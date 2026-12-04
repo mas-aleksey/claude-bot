@@ -2842,8 +2842,11 @@ $('tpaste').onclick = async () => {
   if (!text) text = prompt('текст для терминала') || '';
   if (text) { t.paste(text); t.focus(); }
 };
-// Что сейчас в шторке. Браузер без строки вкладок недоступен — тогда всегда терминал.
-const drawer = () => !$('drawtabs').hidden && localStorage.getItem('drawer') === 'browser' ? 'browser' : 'term';
+// Что сейчас в шторке. Браузер без своей вкладки недоступен — тогда терминал.
+const drawer = () => {
+  const d = localStorage.getItem('drawer');
+  return d === 'cron' || (d === 'browser' && !$('dt-br').hidden) ? d : 'term';
+};
 term.style.setProperty('--th', (localStorage.getItem('termh') || Math.round(innerHeight * 0.4)) + 'px');
 
 // Полоска и переключает, и тянет — разводим по расстоянию: сдвиг до четырёх пикселей
@@ -2988,17 +2991,97 @@ const brOpen = async () => {
     if (brOn()) { brSay('связь потеряна, переподключаюсь…'); setTimeout(brSync, 2000); }
   };
 };
+// Расписание: `/data/schedule.json` бота, его задачи и их запуски. Правит файл редактор
+// панели или claude, вкладка только смотрит, запускает и выключает. Опрос раз в 5 с и
+// только пока вкладка на экране.
+let cronTimer = 0, cronFile = '/data/schedule.json', cronExists = false;
+const CRON_HINT = `Задача — объект в списке:
+[{"name": "digest", "cron": "0 9 * * 1-5", "prompt": "/porto-digest",
+  "tools": ["Skill", "Bash"], "enabled": true}]
+cron — минута час день месяц день_недели, по времени сервера.
+Необязательные поля: project, model, effort, tools ([] — без инструментов), enabled.`;
+const cronWhen = (sec) => {
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  const hm = d.toTimeString().slice(0, 5);
+  return d.toDateString() === new Date().toDateString() ? hm
+    : d.toLocaleDateString('ru', {day: 'numeric', month: 'short'}) + ' ' + hm;
+};
+const cronRow = (j) => {
+  const l = j.last;
+  const st = j.running ? 'идёт' : !l ? '' : !l.end ? 'оборван' : l.error ? '✗ ' + l.error : '✓';
+  const link = l && l.session ? ` <button class=csess data-project="${esc(l.project)}"
+    data-id="${esc(l.session)}">сессия</button>` : '';
+  const next = j.error ? `<span class=cbad>${esc(j.error)}</span>` : j.enabled ? cronWhen(j.next) : 'выкл';
+  return `<tr class="${j.enabled ? '' : 'off'}" data-name="${esc(j.name)}">
+    <td><button class=ctog title="${j.enabled ? 'выключить' : 'включить'}">⏻</button></td>
+    <td title="${esc(j.prompt)}">${esc(j.name)}</td><td><code>${esc(j.cron)}</code></td>
+    <td>${next}</td>
+    <td class=clast title="${esc(st)}">${l ? cronWhen(l.at) : '—'} ${esc(st)}${link}</td>
+    <td><button class=crun title="запустить сейчас"${j.error ? ' disabled' : ''}>▶</button></td></tr>`;
+};
+async function cronLoad() {
+  let d;
+  try {
+    const r = await fetch('api/cron');
+    if (!r.ok) throw new Error('ответ ' + r.status);
+    d = await r.json();
+  } catch (e) { $('csay').textContent = 'расписание не получить: ' + e.message; return; }
+  cronFile = d.path; cronExists = d.exists;
+  $('csay').textContent = d.path;
+  $('cerr').hidden = !d.error;
+  $('cerr').textContent = d.error ? d.error + ' — работает прошлая исправная версия' : '';
+  $('ctable').innerHTML = d.jobs.length ? '<tr><th></th><th>задача</th><th>cron</th>'
+    + '<th>следующий</th><th>последний</th><th></th></tr>' + d.jobs.map(cronRow).join('') : '';
+  $('chint').hidden = d.jobs.length > 0;
+  $('chint').textContent = (d.exists ? 'Задач нет. ' : 'Файла нет, «править» создаст его. ') + CRON_HINT;
+}
+function cronSync() {
+  clearInterval(cronTimer); cronTimer = 0;
+  if (!document.body.classList.contains('term') || drawer() !== 'cron' || document.hidden) return;
+  cronLoad();
+  cronTimer = setInterval(cronLoad, 5000);
+}
+$('ctable').onclick = async (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const name = b.closest('tr').dataset.name;
+  if (b.classList.contains('csess')) {
+    addPane({pane: uid(), project: b.dataset.project, session: b.dataset.id, next: 0, title: name});
+    return;
+  }
+  b.disabled = true;
+  const url = b.classList.contains('crun') ? 'api/cron/run' : 'api/cron/toggle';
+  if (await ask(url, {name}, 'не вышло')) cronLoad();
+  else b.disabled = false;
+};
+$('cedit').onclick = async () => {
+  if (!cronExists) {
+    const i = cronFile.lastIndexOf('/');
+    if (!await ask('api/new', {dir: cronFile.slice(0, i), name: cronFile.slice(i + 1)}, 'не создать')) return;
+    cronExists = true;
+  }
+  addPane({pane: uid(), file: cronFile});
+};
+$('creload').onclick = cronLoad;
+
 function brSync() {
-  document.body.classList.toggle('dbrowser', drawer() === 'browser');
-  $('bview').hidden = drawer() !== 'browser';
-  $('dt-term').classList.toggle('on', drawer() === 'term');
-  $('dt-br').classList.toggle('on', drawer() === 'browser');
+  const d = drawer();
+  document.body.classList.toggle('dbrowser', d === 'browser');
+  document.body.classList.toggle('dcron', d === 'cron');
+  $('bview').hidden = d !== 'browser';
+  $('cview').hidden = d !== 'cron';
+  $('dt-term').classList.toggle('on', d === 'term');
+  $('dt-br').classList.toggle('on', d === 'browser');
+  $('dt-cron').classList.toggle('on', d === 'cron');
+  cronSync();
   if (brOn()) brOpen();
   else brClose(`шторка скрыта: term=${document.body.classList.contains('term')} drawer=${drawer()} hidden=${document.hidden}`);
 }
 const setDrawer = (d) => { localStorage.setItem('drawer', d); showTerm(true); };
 $('dt-term').onclick = () => setDrawer('term');
 $('dt-br').onclick = () => setDrawer('browser');
+$('dt-cron').onclick = () => setDrawer('cron');
 brsel.onchange = () => { localStorage.setItem('brtab', brsel.value); brClose('смена вкладки в списке'); brSync(); };
 $('brback').onclick = () => brSend({t: 'back'});
 // Запасной путь к клавиатуре: поле, которое проба не узнала (чужой iframe, своё
@@ -3097,9 +3180,9 @@ brin.oninput = (e) => {
   brin.value = '';
 };
 
-// Вкладка «браузер» есть, только если сервер его видит; иначе шторка — один терминал.
+// Вкладка «браузер» есть, только если сервер его видит.
 brTabs().then((tabs) => {
-  $('drawtabs').hidden = !tabs;
+  $('dt-br').hidden = !tabs;
   if (localStorage.getItem('term') === '1') showTerm(true);
 });
 

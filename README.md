@@ -44,6 +44,29 @@ prompt, so a caption and its file arrive as one message — the CLI reads the fi
 Telegram's Bot API caps downloads at 20 MB; larger files are refused with a message.
 The directory grows unbounded, prune it on the host if that matters.
 
+## Scheduled prompts
+
+The bot runs prompts on a timer from `/data/schedule.json`. It rereads the file every
+minute when it changes, so adding, editing or removing a job needs no restart.
+
+```json
+[{"name": "digest", "cron": "0 9 * * 1-5", "prompt": "/digest",
+  "project": "/projects/app", "model": "sonnet", "effort": "low",
+  "tools": ["Skill", "Bash"], "enabled": true}]
+```
+
+Only `name`, `cron` and `prompt` are required. `cron` has the usual five fields in the
+container's `TZ`. `tools` limits the run: omitted means everything, `[]` means no tools.
+
+Each run is a new session started the same way as a prompt from the web panel. It shows
+up in the session list and can be stopped there. The panel's drawer has a «расписание» tab:
+next and last run, a link to the session, run now, enable or disable, open the file in
+the editor. A broken file keeps the last good version running and shows the error there.
+
+There is no catch-up and no queue. A minute missed while the bot was down is skipped. So
+is a run whose previous one is still going. The bundled `schedule` skill teaches Claude
+the format, so "run this every morning" in a chat works.
+
 ## One container per project
 
 Each instance gets its own Docker-in-Docker daemon, so the host's containers are

@@ -33,6 +33,7 @@ from aiohttp import web
 
 import account
 import browser
+import cron
 import files
 import runner
 import sessions
@@ -167,15 +168,6 @@ def _int(value: str | None) -> int:
         return 0
 
 
-# Только форма имени: значение уходит в argv через create_subprocess_exec, без шелла,
-# поэтому это гигиена, а не защита. Неизвестное имя модели отвергнет сам claude, и
-# теперь его текст видно в панели.
-MODEL_RE = re.compile(r"[a-zA-Z0-9._-]{2,64}\Z")
-
-# Уровни усилия, которые принимает CLI (`claude --effort`). Список закрытый и короткий,
-# поэтому проверка множеством, а не регуляркой: незнакомое значение CLI молча заменит
-# своим дефолтом, и панель показывала бы одно, а claude думал другим.
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 
@@ -211,7 +203,7 @@ def _answered_locally(ev: dict) -> bool:
 
 async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
                  got: asyncio.Future, model: str | None = None, adopt: bool = False,
-                 effort: str | None = None) -> None:
+                 effort: str | None = None, tools: list[str] | None = None) -> str:
     """Довести запуск до конца, ничего не рендеря: вывод claude сам пишет в транскрипт,
     а панель его тейлит. Наружу отдаём только первый session_id — панели нужно знать,
     какой файл читать, особенно когда сессия новая и id придумал claude.
@@ -219,6 +211,9 @@ async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
     `adopt` ставит промпт, который ждал очереди без сессии, в сессию предыдущего
     прогона. Без него два промпта подряд в пустую панель открыли бы две разные сессии
     вместо продолжения разговора.
+
+    Возвращает текст ошибки, пустой — прогон прошёл. Нужен расписанию: панель берёт
+    ошибку из `_errors`, а итог планового запуска пишется в историю задачи.
     """
     sid = session_id
     err = ""
@@ -233,7 +228,7 @@ async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
             # ровно то, ради чего делалась параллельность.
             async for ev in runner.run(prompt, project, session_id,
                                        model or store.get("model"), scope=scope,
-                                       effort=effort):
+                                       effort=effort, tools=tools):
                 if not got.done() and (sid := ev.get("session_id") or sid):
                     got.set_result(sid)
                 # Внятная причина приходит в `result`, а не в стоп-коде: лимит подписки,
@@ -270,6 +265,26 @@ async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
         # уже могло некому, а невынутое исключение из future засоряет лог.
         if not got.done():
             got.set_result(sid)
+    return err
+
+
+def launch(pane: str, prompt: str, project: str, session_id: str | None = None,
+           model: str | None = None, effort: str | None = None,
+           tools: list[str] | None = None) -> tuple[asyncio.Task, asyncio.Future, int]:
+    """Поставить промпт в панель `pane`: задача прогона, будущий id сессии и сколько
+    запусков впереди. Одна дорога для панели и для расписания — поэтому плановый
+    прогон виден в `/api/status` и останавливается тем же «стоп»."""
+    scope = f"web:{pane}"
+    queued = runner.ahead(scope)
+    got: asyncio.Future = asyncio.get_running_loop().create_future()
+    # Задача живёт дольше запроса: ответ панели — только session_id, а прогон
+    # продолжается в фоне и виден ей через транскрипт.
+    task = asyncio.create_task(_drive(scope, prompt, project, session_id, got, model,
+                                      adopt=bool(queued) and session_id is None,
+                                      effort=effort, tools=tools))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task, got, queued
 
 
 async def index(_: web.Request) -> web.Response:
@@ -500,24 +515,18 @@ async def api_prompt(req: web.Request) -> web.Response:
     if session_id and not transcript.SESSION_RE.match(session_id):
         raise web.HTTPBadRequest(text="плохой id сессии")
     model = (data.get("model") or "").strip() or None
-    if model and not MODEL_RE.match(model):
+    if model and not runner.MODEL_RE.match(model):
         raise web.HTTPBadRequest(text="плохое имя модели")
     effort = (data.get("effort") or "").strip() or None
-    if effort and effort not in EFFORTS:
+    if effort and effort not in runner.EFFORTS:
         raise web.HTTPBadRequest(text="плохое усилие")
+    try:
+        tools = runner.check_tools(data.get("tools"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err)) from err
     project = _project(data.get("project") or "")
 
-    scope = f"web:{pane}"
-    queued = runner.ahead(scope)
-
-    got: asyncio.Future = asyncio.get_running_loop().create_future()
-    # Задача живёт дольше запроса: ответ панели — только session_id, а прогон
-    # продолжается в фоне и виден ей через транскрипт.
-    task = asyncio.create_task(_drive(scope, prompt, project, session_id, got, model,
-                                      adopt=bool(queued) and session_id is None,
-                                      effort=effort))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    _, got, queued = launch(pane, prompt, project, session_id, model, effort, tools)
     if queued:
         # Ждать нечего: прогон начнётся после предыдущего, а id новой сессии панель
         # подберёт из /api/status по своему скоупу — в том числе после F5.
@@ -591,6 +600,35 @@ async def api_login_code(req: web.Request) -> web.Response:
     return web.json_response({"ok": ok, "detail": detail})
 
 
+async def api_cron(_: web.Request) -> web.Response:
+    """Расписание для вкладки шторки: задачи, следующий и последний запуск.
+    Файл перечитывается здесь же, если менялся, — правка видна без ожидания цикла."""
+    return web.json_response(await asyncio.to_thread(cron.listing))
+
+
+async def api_cron_run(req: web.Request) -> web.Response:
+    """Запустить задачу сейчас, мимо расписания. Выключенную тоже: кнопка — это
+    «прогнать руками», а не «включить»."""
+    data = await req.json()
+    job = cron.find(data.get("name") or "")
+    if job is None:
+        raise web.HTTPNotFound(text="нет такой задачи")
+    if job.error:
+        raise web.HTTPBadRequest(text=job.error)
+    if why := cron.start(job, launch):
+        raise web.HTTPConflict(text=why)
+    return web.json_response({"ok": True})
+
+
+async def api_cron_toggle(req: web.Request) -> web.Response:
+    data = await req.json()
+    try:
+        on = await asyncio.to_thread(cron.toggle, data.get("name") or "")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err)) from None
+    return web.json_response({"enabled": on})
+
+
 async def api_cancel(req: web.Request) -> web.Response:
     data = await req.json()
     pane = data.get("pane") or ""
@@ -627,6 +665,9 @@ def build() -> web.Application:
         web.post("/api/prompt", api_prompt),
         web.post("/api/upload", files.api_upload),
         web.post("/api/cancel", api_cancel),
+        web.get("/api/cron", api_cron),
+        web.post("/api/cron/run", api_cron_run),
+        web.post("/api/cron/toggle", api_cron_toggle),
         web.post("/api/login", api_login),
         web.post("/api/login/code", api_login_code),
         web.post("/api/logout", api_logout),

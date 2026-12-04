@@ -1,0 +1,251 @@
+"""Расписание: разбор cron, файл без рестарта, запуск той же дорогой, что из панели."""
+
+import asyncio
+import itertools
+import json
+import os
+from datetime import datetime
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+os.environ.setdefault("TG_BOT_TOKEN", "x")  # app читает env на импорте
+
+import cron
+import runner
+import sessions
+import webui
+
+# Отпечаток файла — mtime и размер. Две записи подряд одной длины могут попасть в одну
+# и ту же mtime, поэтому тест двигает её сам.
+_mtime = itertools.count(10**18, 10**9)
+
+
+def write(path, data) -> None:
+    path.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+    os.utime(path, ns=(0, next(_mtime)))
+
+
+@pytest.fixture(autouse=True)
+def schedule(tmp_path, monkeypatch):
+    (tmp_path / "proj").mkdir()
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(cron, "SCHEDULE", tmp_path / "schedule.json")
+    monkeypatch.setattr(cron, "_cache", {"stamp": None, "jobs": [], "error": None})
+    monkeypatch.setattr(cron, "_running", set())
+    yield tmp_path / "schedule.json"
+    for d in (runner._queues, runner._last, runner._runs):
+        d.clear()
+
+
+def test_tool_args():
+    assert runner.tool_args(None) == ["--mcp-config", runner.MCP]
+    assert runner.tool_args([]) == ["--tools", "", "--strict-mcp-config"]
+    assert runner.tool_args(["Bash", "Read"]) == ["--tools", "Bash,Read", "--strict-mcp-config"]
+    assert runner.tool_args(["Read", "mcp__playwright__browser_navigate"]) == [
+        "--tools", "Read", "--mcp-config", runner.MCP]
+
+
+@pytest.mark.parametrize("tools", ["Bash", ["Bash Read"], [1], ["--x"], {"Bash": 1}])
+def test_check_tools_rejects(tools):
+    with pytest.raises(ValueError):
+        runner.check_tools(tools)
+
+
+def test_parse():
+    s = cron.parse("*/15 9-17 1,15 * 7")
+    assert s.minutes == {0, 15, 30, 45}
+    assert s.hours == set(range(9, 18))
+    assert s.days == {1, 15}
+    assert s.weekdays == {0}
+    assert not s.any_day and not s.any_weekday
+    assert cron.parse("5/20 * * * *").minutes == {5, 25, 45}
+
+
+@pytest.mark.parametrize("expr", [None, "", "* * * *", "* * * * * *", "60 * * * *",
+                                  "* 24 * * *", "* * 0 * *", "*/0 * * * *", "5-1 * * * *",
+                                  "0 9 * * mon", "1,,2 * * * *"])
+def test_parse_rejects(expr):
+    with pytest.raises(ValueError):
+        cron.parse(expr)
+
+
+def test_matches_days_or():
+    """Ограничены оба дневных поля — хватает любого, как в cron."""
+    s = cron.parse("0 9 13 * 5")
+    assert cron.matches(s, datetime(2026, 11, 13, 9, 0))  # пятница, 13-е
+    assert cron.matches(s, datetime(2026, 11, 20, 9, 0))  # пятница
+    assert cron.matches(s, datetime(2026, 12, 13, 9, 0))  # воскресенье, 13-е
+    assert not cron.matches(s, datetime(2026, 11, 19, 9, 0))
+    assert not cron.matches(s, datetime(2026, 11, 20, 9, 1))
+    weekdays = cron.parse("0 9 * * 1-5")
+    assert cron.matches(weekdays, datetime(2026, 11, 30, 9, 0))  # понедельник
+    assert not cron.matches(weekdays, datetime(2026, 11, 29, 9, 0))  # воскресенье
+
+
+def test_next_run():
+    after = datetime(2026, 11, 30, 23, 59, 30)
+    assert cron.next_run(cron.parse("* * * * *"), after) == datetime(2026, 12, 1, 0, 0)
+    assert cron.next_run(cron.parse("30 8 * * 1"), after) == datetime(2026, 12, 7, 8, 30)
+    assert cron.next_run(cron.parse("0 0 1 1 *"), after) == datetime(2027, 1, 1, 0, 0)
+    assert cron.next_run(cron.parse("0 0 29 2 *"), after) == datetime(2028, 2, 29, 0, 0)
+    assert cron.next_run(cron.parse("0 0 30 2 *"), after) is None
+    # Строго после: текущая минута уже прошла.
+    assert cron.next_run(cron.parse("0 9 * * *"), datetime(2026, 12, 1, 9, 0)) == \
+        datetime(2026, 12, 2, 9, 0)
+
+
+def test_load_without_restart(schedule):
+    assert cron.load() == ([], None)
+    write(schedule, "")
+    assert cron.load() == ([], None)
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi"}])
+    assert [j.name for j in cron.load()[0]] == ["a"]
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi"},
+                     {"name": "b", "cron": "0 9 * * *", "prompt": "hi", "enabled": False}])
+    assert [(j.name, j.enabled) for j in cron.load()[0]] == [("a", True), ("b", False)]
+    schedule.unlink()
+    assert cron.load() == ([], None)
+
+
+def test_broken_file_keeps_jobs(schedule):
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi"}])
+    cron.load()
+    write(schedule, '[{"name": "a",')
+    jobs, err = cron.load()
+    assert [j.name for j in jobs] == ["a"]
+    assert err.startswith("schedule.json:")
+    write(schedule, {"name": "a"})
+    assert [j.name for j in cron.load()[0]] == ["a"]
+    write(schedule, [])
+    assert cron.load() == ([], None)
+
+
+def test_bad_entry_disables_only_itself(schedule):
+    ok = {"cron": "0 9 * * *", "prompt": "hi"}
+    write(schedule, [
+        {"name": "ok", **ok, "tools": [], "model": "sonnet", "effort": "low"},
+        {"name": "ok", **ok},
+        {"name": "with space", **ok},
+        {"name": "c", **ok, "cron": "0 9 * *"},
+        {"name": "d", **ok, "tool": []},
+        {"name": "e", **ok, "tools": "Bash"},
+        {"name": "f", **ok, "prompt": "  "},
+        {"name": "g", **ok, "effort": "huge"},
+        {"name": "h", **ok, "enabled": "no"},
+        "строка",
+    ])
+    jobs, err = cron.load()
+    assert err is None
+    assert [(j.name, bool(j.error)) for j in jobs] == [
+        ("ok", False), ("ok", True), ("#3", True), ("c", True), ("d", True), ("e", True),
+        ("f", True), ("g", True), ("h", True), ("#10", True)]
+    assert jobs[0].tools == [] and jobs[0].model == "sonnet"
+    assert "tool" in jobs[4].error
+
+
+def test_toggle(schedule):
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "привет"}])
+    assert cron.toggle("a") is False
+    saved = json.loads(schedule.read_text(encoding="utf-8"))
+    assert saved == [{"name": "a", "cron": "* * * * *", "prompt": "привет", "enabled": False}]
+    assert cron.find("a").enabled is False
+    assert cron.toggle("a") is True
+    with pytest.raises(ValueError):
+        cron.toggle("nope")
+    write(schedule, "[")
+    with pytest.raises(ValueError):
+        cron.toggle("a")
+
+
+def fake_launch(calls, gate):
+    def launch(pane, prompt, project, session_id, model, effort, tools):
+        calls.append({"pane": pane, "prompt": prompt, "project": project, "tools": tools})
+        got = asyncio.get_running_loop().create_future()
+        got.set_result("sid-1")
+
+        async def run():
+            await gate.wait()
+            return ""
+        return asyncio.create_task(run()), got, 0
+    return launch
+
+
+async def test_start_once_and_history(schedule, tmp_path):
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi", "tools": []}])
+    calls, gate = [], asyncio.Event()
+    launch = fake_launch(calls, gate)
+    job = cron.find("a")
+    assert cron.start(job, launch) == ""
+    assert cron.start(job, launch) == "прошлый запуск ещё идёт"
+    await asyncio.sleep(0.01)
+    rec = cron.last("a")
+    assert rec["session"] == "sid-1" and "end" not in rec
+    assert cron.listing()["jobs"][0]["running"] is True
+    gate.set()
+    await asyncio.gather(*cron._tasks)
+    rec = cron.last("a")
+    assert rec["end"] >= rec["at"] and rec["error"] == ""
+    assert calls == [{"pane": "cron-a", "prompt": "hi", "project": str(tmp_path / "proj"),
+                      "tools": []}]
+    assert cron.start(job, launch) == ""  # прошлый закончился — снова можно
+    await asyncio.gather(*cron._tasks)
+
+
+async def test_tick_skips_disabled_and_broken(schedule):
+    write(schedule, [{"name": "on", "cron": "0 9 * * *", "prompt": "hi"},
+                     {"name": "off", "cron": "0 9 * * *", "prompt": "hi", "enabled": False},
+                     {"name": "bad", "cron": "0 9 * * *", "prompt": ""},
+                     {"name": "later", "cron": "0 10 * * *", "prompt": "hi"}])
+    calls, gate = [], asyncio.Event()
+    gate.set()
+    cron.tick(datetime(2026, 12, 1, 9, 0), fake_launch(calls, gate))
+    await asyncio.gather(*cron._tasks)
+    assert [c["pane"] for c in calls] == ["cron-on"]
+
+
+async def test_unknown_project_is_recorded(schedule):
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi", "project": "nope"}])
+    assert cron.start(cron.find("a"), None) == "нет такого проекта: nope"
+    assert cron.last("a")["error"] == "нет такого проекта: nope"
+
+
+async def test_api(schedule, monkeypatch):
+    async def fake_run(prompt, cwd, session_id=None, model=None, scope="0", effort=None,
+                       tools=None):
+        assert scope == "web:cron-a" and tools == [] and session_id is None
+        yield {"type": "system", "subtype": "init",
+               "session_id": "11111111-2222-3333-4444-555555555555"}
+        yield {"type": "result", "result": "готово"}
+
+    monkeypatch.setattr(runner, "run", fake_run)
+    write(schedule, [{"name": "a", "cron": "0 9 * * *", "prompt": "hi", "tools": []},
+                     {"name": "b", "cron": "bad", "prompt": "hi"}])
+    c = TestClient(TestServer(webui.build()))
+    await c.start_server()
+    try:
+        data = await (await c.get("/api/cron")).json()
+        assert data["exists"] and data["error"] is None
+        a, b = data["jobs"]
+        assert a["next"] and not a["error"] and a["last"] is None
+        assert b["error"] and b["next"] is None
+
+        assert (await c.post("/api/cron/run", json={"name": "zz"})).status == 404
+        assert (await c.post("/api/cron/run", json={"name": "b"})).status == 400
+        assert (await c.post("/api/cron/run", json={"name": "a"})).status == 200
+        await asyncio.gather(*cron._tasks)
+        last = (await (await c.get("/api/cron")).json())["jobs"][0]["last"]
+        assert last["session"] == "11111111-2222-3333-4444-555555555555"
+        assert last["error"] == ""
+
+        r = await c.post("/api/cron/toggle", json={"name": "a"})
+        assert await r.json() == {"enabled": False}
+        data = await (await c.get("/api/cron")).json()
+        assert data["jobs"][0]["enabled"] is False and data["jobs"][0]["next"] is None
+        assert (await c.post("/api/cron/toggle", json={"name": "zz"})).status == 400
+
+        write(schedule, "{")
+        data = await (await c.get("/api/cron")).json()
+        assert data["error"] and len(data["jobs"]) == 2
+    finally:
+        await c.close()

@@ -24,6 +24,7 @@ from aiogram.types import (
 )
 
 import account
+import cron
 import files
 import render
 import runner
@@ -729,7 +730,13 @@ async def main() -> None:
     await mark_orphan(bot)
     if WEB_PORT:
         await webui.start(WEB_PORT)
-    await dp.start_polling(bot)
+    # Расписание — в процессе бота: запускает той же дорогой, что панель, и без бота ему
+    # всё равно некуда было бы слать промпты.
+    schedule = asyncio.create_task(cron.loop(webui.launch))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        schedule.cancel()
 
 
 if __name__ == "__main__":

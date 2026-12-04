@@ -27,8 +27,48 @@ SETTINGS = "/opt/claude/settings.json"
 # --mcp-config — the image's own MCP servers (the shared browser), added on top of the ones
 # the user registers through /mcp: without --strict-mcp-config the two lists merge.
 MCP = "/opt/claude/mcp.json"
-BASE = ["claude", "--permission-mode", "bypassPermissions", "--settings", SETTINGS,
-        "--mcp-config", MCP]
+BASE = ["claude", "--permission-mode", "bypassPermissions", "--settings", SETTINGS]
+
+# Форма имени из списка инструментов: `Bash`, `WebFetch`, `mcp__playwright`. Значения идут
+# в argv без шелла, так что это гигиена, а не защита: незнакомое имя CLI просто не найдёт.
+TOOL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,127}\Z")
+
+# Имя модели и уровни усилия — те же проверки и для панели, и для расписания.
+# Только форма имени: неизвестную модель отвергнет сам claude, и его текст будет виден.
+MODEL_RE = re.compile(r"[a-zA-Z0-9._-]{2,64}\Z")
+# Список закрытый: незнакомое значение CLI молча заменил бы своим дефолтом, и панель
+# показывала бы одно, а claude думал другим.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def check_tools(tools: object) -> list[str] | None:
+    """Список инструментов запуска: None — все, как обычно; [] — ни одного.
+    Кривой список — ValueError с текстом для человека."""
+    if tools is None:
+        return None
+    if not isinstance(tools, list) or not all(isinstance(t, str) and TOOL_RE.match(t)
+                                              for t in tools):
+        raise ValueError("tools — список имён инструментов, например [\"Bash\", \"Read\"]")
+    return tools
+
+
+def tool_args(tools: list[str] | None) -> list[str]:
+    """Аргументы CLI под набор инструментов.
+
+    `--tools` ограничивает только встроенные. MCP он не трогает, поэтому без имён
+    `mcp__…` в списке серверы отключаются целиком: `--strict-mcp-config` без
+    `--mcp-config` не грузит ни одного, ни образного браузера, ни добавленных через /mcp.
+
+    ponytail: любое имя `mcp__…` оставляет все MCP-серверы, не только названный.
+    Сузить до одного — перечислять остальные в `--disallowedTools`, когда понадобится.
+    """
+    if tools is None:
+        return ["--mcp-config", MCP]
+    builtin = [t for t in tools if not t.startswith("mcp__")]
+    args = ["--tools", ",".join(builtin)]
+    if len(builtin) < len(tools):
+        return [*args, "--mcp-config", MCP]
+    return [*args, "--strict-mcp-config"]
 CONFIG = "/root/.claude.json"
 # Домен OAuth уже переезжал (claude.ai → claude.com), поэтому ловим по пути /oauth/,
 # а не по списку хостов. Проверено на 2.1.220: claude.com/cai/oauth/authorize?...
@@ -325,16 +365,17 @@ async def run(
     model: str | None = None,
     scope: str = "0",
     effort: str | None = None,
+    tools: list[str] | None = None,
 ) -> AsyncIterator[dict]:
     """Событие за событием из `--output-format stream-json`.
 
     Служебные события бота отдаются с типом `_bot` — так вызывающему не нужен
-    второй канал под ошибки и код возврата.
+    второй канал под ошибки и код возврата. `tools` — см. `tool_args`.
     """
     trust(cwd)
     # Промпт уходит в stdin, а не в argv: см. `Drain` — только в этом режиме процесс
     # переживает конец хода и доносит фоновые задачи до конца.
-    argv = [*BASE, "-p", "--input-format", "stream-json",
+    argv = [*BASE, *tool_args(tools), "-p", "--input-format", "stream-json",
             "--output-format", "stream-json", "--verbose",
             # Следующий промпт предсказывает сам CLI отдельным запросом после хода:
             # событие `prompt_suggestion`, 2–12 слов, в транскрипт не попадает.
@@ -347,7 +388,7 @@ async def run(
         argv += ["--model", model]
     # Усилие выбирается в панели рядом с моделью. Незнакомое значение CLI не роняет —
     # предупреждает и берёт своё, — но пускать сюда что попало всё равно незачем: список
-    # закрытый, и проверяет его `webui.EFFORTS` на входе.
+    # закрытый, и проверяет его `EFFORTS` на входе.
     if effort:
         argv += ["--effort", effort]
 

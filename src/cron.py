@@ -1,0 +1,360 @@
+"""Промпты по расписанию: файл `/data/schedule.json`, цикл раз в минуту, вкладка в шторке.
+
+Файл — единственный источник. Его правят claude изнутри песочницы и человек в редакторе
+панели, поэтому он перечитывается на каждом тике, когда сменились mtime или размер:
+создать, поправить и удалить задачу можно без рестарта.
+
+```json
+[{"name": "porto", "cron": "0 9 * * *", "prompt": "/porto-digest",
+  "project": "/projects", "model": "sonnet", "effort": "low",
+  "tools": ["Skill", "Bash"], "enabled": true}]
+```
+
+Обязательны `name`, `cron`, `prompt`. Время — локальное время контейнера (`TZ`).
+`tools`: нет ключа — все инструменты, `[]` — ни одного (см. `runner.tool_args`).
+
+Запуск идёт той же дорогой, что промпт из панели (`webui.launch`), в скоуп
+`web:cron-<name>`: прогон виден в `/api/status`, останавливается тем же «стоп», сессия
+ложится в общий список. Каждый запуск — новая сессия.
+
+Чего нет сознательно:
+- догона: бот лежал в нужную минуту — запуск пропал;
+- очереди: прошлый запуск задачи ещё идёт — новый пропускается, а не копится;
+- результата в Telegram: итог читается в сессии.
+
+Битый файл не останавливает расписание: работает последняя исправная версия, ошибка видна
+во вкладке. Битая задача выключает только себя.
+"""
+
+import asyncio
+import dataclasses
+import json
+import logging
+import re
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import runner
+import sessions
+import store
+
+log = logging.getLogger("claude_bot.cron")
+
+SCHEDULE = Path("/data/schedule.json")
+# Префикс панели: скоуп прогона `web:cron-<name>`, и `webui.PANE_RE` его пропускает.
+PANE = "cron-"
+NAME_RE = re.compile(r"[0-9a-zA-Z-]{1,40}\Z")
+FIELDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+KEYS = {"name", "cron", "prompt", "project", "model", "effort", "tools", "enabled"}
+# Дальше этого `next_run` не ищет: `0 0 30 2 *` не наступит никогда, и без предела
+# поиск крутился бы бесконечно.
+HORIZON = timedelta(days=5 * 366)
+
+
+@dataclasses.dataclass(frozen=True)
+class Spec:
+    minutes: frozenset
+    hours: frozenset
+    days: frozenset
+    months: frozenset
+    weekdays: frozenset  # 0 — воскресенье, 7 сведено к 0
+    any_day: bool
+    any_weekday: bool
+
+
+def _field(text: str, lo: int, hi: int) -> set[int]:
+    out: set[int] = set()
+    for part in text.split(","):
+        rng, slash, step_s = part.partition("/")
+        step = int(step_s) if slash else 1
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a, b = (int(x) for x in rng.split("-", 1))
+        else:
+            # `5/15` в cron — «с пятой, каждые пятнадцать», то есть до конца диапазона.
+            a = int(rng)
+            b = hi if slash else a
+        if not lo <= a <= b <= hi or step < 1:
+            raise ValueError
+        out.update(range(a, b + 1, step))
+    return out
+
+
+def parse(expr: object) -> Spec:
+    """Пять полей cron: минута, час, день месяца, месяц, день недели.
+    Числа, `*`, списки через запятую, диапазоны и шаг. Имён (`mon`, `jan`) нет."""
+    parts = expr.split() if isinstance(expr, str) else []
+    if len(parts) != 5:
+        raise ValueError("cron — пять полей: минута час день месяц день_недели")
+    try:
+        sets = [_field(p, lo, hi) for p, (lo, hi) in zip(parts, FIELDS, strict=True)]
+    except ValueError:
+        raise ValueError(f"не разобрать cron «{expr}»") from None
+    return Spec(frozenset(sets[0]), frozenset(sets[1]), frozenset(sets[2]),
+                frozenset(sets[3]), frozenset(d % 7 for d in sets[4]),
+                parts[2] == "*", parts[4] == "*")
+
+
+def _day_ok(spec: Spec, dt: datetime) -> bool:
+    if dt.month not in spec.months:
+        return False
+    dom = dt.day in spec.days
+    dow = (dt.weekday() + 1) % 7 in spec.weekdays
+    # Как в cron: если ограничены оба поля, хватает любого из них.
+    if spec.any_day or spec.any_weekday:
+        return dom and dow
+    return dom or dow
+
+
+def matches(spec: Spec, dt: datetime) -> bool:
+    return dt.minute in spec.minutes and dt.hour in spec.hours and _day_ok(spec, dt)
+
+
+def next_run(spec: Spec, after: datetime) -> datetime | None:
+    """Ближайшая минута строго после `after`. Шагает днями и часами, а не минутами:
+    иначе задача раз в год стоила бы полмиллиона итераций на каждый опрос вкладки."""
+    t = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    end = after + HORIZON
+    while t <= end:
+        if not _day_ok(spec, t):
+            t = (t + timedelta(days=1)).replace(hour=0, minute=0)
+        elif t.hour not in spec.hours:
+            t = (t + timedelta(hours=1)).replace(minute=0)
+        elif t.minute not in spec.minutes:
+            t += timedelta(minutes=1)
+        else:
+            return t
+    return None
+
+
+@dataclasses.dataclass
+class Job:
+    name: str
+    cron: str = ""
+    prompt: str = ""
+    project: str = ""
+    model: str | None = None
+    effort: str | None = None
+    tools: list[str] | None = None
+    enabled: bool = True
+    spec: Spec | None = None
+    error: str = ""
+
+
+def _opt_str(item: dict, key: str) -> str | None:
+    value = item.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} — строка")
+    return value or None
+
+
+def _job(item: object, i: int, seen: set[str]) -> Job:
+    if not isinstance(item, dict):
+        return Job(name=f"#{i}", error="задача — объект {...}")
+    name = item.get("name")
+    job = Job(name=name if isinstance(name, str) and NAME_RE.match(name) else f"#{i}",
+              cron=str(item.get("cron") or ""), prompt=str(item.get("prompt") or ""),
+              project=str(item.get("project") or ""))
+    try:
+        if job.name != name:
+            raise ValueError("name — латиница, цифры и дефис, до 40 знаков")
+        if name in seen:
+            raise ValueError("имя уже занято другой задачей")
+        seen.add(name)
+        if extra := sorted(set(item) - KEYS):
+            raise ValueError(f"незнакомые поля: {', '.join(extra)}")
+        job.spec = parse(item.get("cron"))
+        if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
+            raise ValueError("prompt — непустая строка")
+        _opt_str(item, "project")
+        job.model = _opt_str(item, "model")
+        if job.model and not runner.MODEL_RE.match(job.model):
+            raise ValueError("плохое имя модели")
+        job.effort = _opt_str(item, "effort")
+        if job.effort and job.effort not in runner.EFFORTS:
+            raise ValueError(f"effort — одно из: {', '.join(runner.EFFORTS)}")
+        job.tools = runner.check_tools(item.get("tools"))
+        job.enabled = item.get("enabled", True)
+        if not isinstance(job.enabled, bool):
+            raise ValueError("enabled — true или false")
+    except ValueError as err:
+        job.error = str(err)
+    return job
+
+
+# Разобранный файл и его отпечаток. Читают и цикл (event loop), и вкладка (через
+# `to_thread`) — отсюда лок.
+_lock = threading.Lock()
+_cache: dict = {"stamp": None, "jobs": [], "error": None}
+
+
+def load() -> tuple[list[Job], str | None]:
+    """Задачи и ошибка файла. Файл перечитывается, только если сменились mtime или размер.
+
+    Битый файл не сбрасывает задачи: остаётся последняя исправная версия, а отпечаток не
+    запоминается — следующий вызов прочтёт файл снова. Так дописанный наполовину файл
+    (claude пишет его не атомарно) подхватится, как только допишется.
+    """
+    with _lock:
+        try:
+            st = SCHEDULE.stat()
+        except FileNotFoundError:
+            _cache.update(stamp=None, jobs=[], error=None)
+            return [], None
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp == _cache["stamp"]:
+            return _cache["jobs"], _cache["error"]
+        try:
+            raw = json.loads(SCHEDULE.read_text(encoding="utf-8").strip() or "[]")
+            if not isinstance(raw, list):
+                raise ValueError("ожидался список задач [...]")
+        except (OSError, ValueError) as err:
+            error = f"{SCHEDULE.name}: {err}"
+            if error != _cache["error"]:
+                log.warning("расписание не прочитано, работает прежнее: %s", error)
+            _cache["error"] = error
+            return _cache["jobs"], error
+        seen: set[str] = set()
+        jobs = [_job(item, i, seen) for i, item in enumerate(raw, 1)]
+        _cache.update(stamp=stamp, jobs=jobs, error=None)
+        log.info("расписание: %d задач", len(jobs))
+        return jobs, None
+
+
+def find(name: str) -> Job | None:
+    return next((j for j in load()[0] if j.name == name), None)
+
+
+def toggle(name: str) -> bool:
+    """Включить или выключить задачу правкой файла. Пишем на месте, а не через rename:
+    так файл сохраняет владельца, и редактор панели увидит новую версию по mtime."""
+    with _lock:
+        try:
+            raw = json.loads(SCHEDULE.read_text(encoding="utf-8").strip() or "[]")
+        except FileNotFoundError:
+            raise ValueError("файла расписания нет") from None
+        except ValueError as err:
+            raise ValueError(f"в файле ошибка, сначала поправь её: {err}") from None
+        for item in raw if isinstance(raw, list) else []:
+            if isinstance(item, dict) and item.get("name") == name:
+                item["enabled"] = item.get("enabled", True) is False
+                SCHEDULE.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                                    encoding="utf-8")
+                return item["enabled"]
+    raise ValueError("нет такой задачи")
+
+
+def project_of(raw: str) -> str:
+    """Каталог запуска: путь или имя проекта из `/projects`. Пусто — тот же проект по
+    умолчанию, что у Telegram: первый в списке."""
+    found = sessions.projects()
+    if not raw:
+        return str(found[0] if found else sessions.PROJECTS_DIR)
+    for p in found:
+        if raw in (str(p), p.name):
+            return str(p)
+    raise ValueError(f"нет такого проекта: {raw}")
+
+
+def _key(name: str) -> str:
+    return f"cron:{name}"
+
+
+def last(name: str) -> dict | None:
+    """Последний запуск: `at`, `project`, `session`, а по окончании — `end` и `error`.
+    Без `end` и без живого прогона — запуск оборвал рестарт бота."""
+    try:
+        return json.loads(store.get(_key(name)) or "null")
+    except ValueError:
+        return None
+
+
+def _record(name: str, rec: dict) -> None:
+    store.put(_key(name), json.dumps(rec, ensure_ascii=False))
+
+
+# Задачи, чей запуск идёт: ставится до старта прогона, иначе двойной клик по «▶» успел бы
+# запустить два раньше, чем первый займёт очередь панели.
+_running: set[str] = set()
+_tasks: set[asyncio.Task] = set()
+
+
+def start(job: Job, launch) -> str:
+    """Запустить задачу. Пустая строка — запущена, иначе причина отказа."""
+    if job.name in _running or runner.ahead(f"web:{PANE}{job.name}"):
+        return "прошлый запуск ещё идёт"
+    try:
+        project = project_of(job.project)
+    except ValueError as err:
+        now = time.time()
+        _record(job.name, {"at": now, "end": now, "error": str(err)})
+        return str(err)
+    _running.add(job.name)
+    task = asyncio.create_task(_fire(job, project, launch))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return ""
+
+
+async def _fire(job: Job, project: str, launch) -> None:
+    rec: dict = {"at": time.time(), "project": project}
+    _record(job.name, rec)
+    try:
+        task, got, _ = launch(PANE + job.name, job.prompt, project, None,
+                              job.model, job.effort, job.tools)
+        # Сессию пишем, как только она известна: вкладка даёт ссылку и на идущий прогон.
+        if sid := await asyncio.shield(got):
+            rec["session"] = sid
+            _record(job.name, rec)
+        rec["error"] = await task
+    except Exception as err:
+        log.exception("расписание: запуск %s упал", job.name)
+        rec["error"] = f"{type(err).__name__}: {err}"
+    finally:
+        rec["end"] = time.time()
+        _record(job.name, rec)
+        _running.discard(job.name)
+
+
+def tick(now: datetime, launch) -> None:
+    for job in load()[0]:
+        if job.enabled and not job.error and job.spec and matches(job.spec, now):
+            why = start(job, launch)
+            log.info("расписание: %s — %s", job.name, why or "запущена")
+
+
+async def loop(launch) -> None:
+    """Раз в минуту, в начале минуты. Пропущенные минуты (бот лежал, цикл стоял) не
+    догоняются: проверяется только текущая. Весной поэтому пропадает час перевода."""
+    done = datetime.fromtimestamp(time.time() // 60 * 60)
+    while True:
+        await asyncio.sleep(60 - time.time() % 60 + 0.2)
+        now = datetime.fromtimestamp(time.time() // 60 * 60)
+        # Местное время, а не epoch: осенью час повторяется, и второй его проход
+        # запустил бы задачи из этого часа ещё раз.
+        if now <= done:
+            continue
+        done = now
+        try:
+            tick(now, launch)
+        except Exception:
+            log.exception("расписание: тик упал")
+
+
+def listing() -> dict:
+    """Всё для вкладки одним ответом."""
+    jobs, error = load()
+    now = datetime.now()
+    rows = []
+    for j in jobs:
+        nxt = next_run(j.spec, now) if j.spec and j.enabled and not j.error else None
+        rows.append({"name": j.name, "cron": j.cron, "prompt": j.prompt,
+                     "project": j.project, "model": j.model, "effort": j.effort,
+                     "tools": j.tools, "enabled": j.enabled, "error": j.error,
+                     "next": nxt.timestamp() if nxt else None,
+                     "last": last(j.name), "running": j.name in _running})
+    return {"path": str(SCHEDULE), "exists": SCHEDULE.exists(), "error": error,
+            "jobs": rows}
