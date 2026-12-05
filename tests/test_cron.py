@@ -14,6 +14,7 @@ os.environ.setdefault("TG_BOT_TOKEN", "x")  # app читает env на импо
 import cron
 import runner
 import sessions
+import store
 import webui
 
 # Отпечаток файла — mtime и размер. Две записи подряд одной длины могут попасть в одну
@@ -301,3 +302,34 @@ def test_project_of_task(tmp_path, monkeypatch):
     for bad in ("tasks", "/etc", str(tmp_path / "nope")):
         with pytest.raises(ValueError):
             cron.project_of(bad)
+
+
+def test_notify_topic(monkeypatch):
+    """Итог задачи — в её топик группы, топик привязан к проекту и разговору задачи.
+    Удалённый в клиенте топик заводится заново."""
+    import asyncio
+
+    from aiogram.exceptions import TelegramBadRequest
+
+    import app
+
+    sent, made = [], []
+
+    class Bot:
+        async def create_forum_topic(self, chat, name):
+            made.append(name)
+            return type("T", (), {"message_thread_id": 40 + len(made)})()
+
+        async def send_message(self, chat, text, message_thread_id=None, **kw):
+            if message_thread_id == 41 and len(made) == 1 and sent:
+                raise TelegramBadRequest(method=None, message="message thread not found")
+            sent.append((chat, message_thread_id))
+
+    monkeypatch.setenv("TG_NOTIFY_CHAT", "-100")
+    monkeypatch.delenv("WEB_SELF", raising=False)
+    asyncio.run(app.notify(Bot(), "probe", "итог", "/p/tasks/probe", "sid-1"))
+    assert sent == [("-100", 41)] and made == ["probe"]
+    assert store.get("41:cwd") == "/p/tasks/probe" and store.session_of("41", "/p/tasks/probe") == "sid-1"
+    asyncio.run(app.notify(Bot(), "probe", "итог", "/p/tasks/probe", "sid-2"))
+    assert made == ["probe", "probe"] and sent[-1] == ("-100", 42)
+    assert store.session_of("42", "/p/tasks/probe") == "sid-2"

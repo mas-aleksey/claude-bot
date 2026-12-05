@@ -34,7 +34,7 @@ A JSON list. Only `name`, `cron` and `prompt` are required.
 | `enabled` | `false` pauses the job without deleting it |
 | `mode` | `dontAsk` or `bypassPermissions`. Default: `dontAsk` for a task folder, `bypassPermissions` otherwise |
 | `check` | Shell command run before the job. Empty output — the job is skipped without the model. Output is appended to the prompt. Non-zero exit — an error in history |
-| `notify` | `true` — the last message of the conversation goes to Telegram, to the first id of `TG_ALLOWED_USER_ID`, with a panel link; a reply to it continues the conversation. A last message of `-` stays silent |
+| `notify` | `true` — the last message of the conversation goes to Telegram with a panel link: to the job's topic in the `TG_NOTIFY_CHAT` group, where any message continues the conversation, or else to the first id of `TG_ALLOWED_USER_ID`. A last message of `-` stays silent |
 
 Time is the container's local time (`TZ`). If both day-of-month and weekday are set, either
 one matches, as in cron.

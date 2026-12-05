@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import html
-import json
 import logging
 import os
 import shlex
@@ -607,47 +606,52 @@ async def handle(msg: Message, prompt: str) -> None:
             await msg.answer(gone)
 
 
-def _remember(m: Message, project: str, sid: str | None) -> None:
-    """Ответ на сообщение `m` продолжит разговор `sid` задачи, а не текущий разговор чата."""
-    if sid:
-        store.put(f"reply:{m.chat.id}:{m.message_id}",
-                  json.dumps({"project": project, "session": sid}))
-
-
-def _reply_target(msg: Message) -> dict | None:
-    """Разговор задачи, если сообщение — ответ на её итог или на прошлый ответ в нём."""
-    r = msg.reply_to_message
-    saved = json.loads(store.get(f"reply:{msg.chat.id}:{r.message_id}") or "null") if r else None
-    # Папку задачи могли удалить: тогда это обычный промпт в текущий проект.
-    return saved if saved and Path(saved["project"]) in sessions.projects() else None
-
-
 async def notify(bot: Bot, name: str, text: str, project: str, sid: str | None) -> None:
-    """Итог запуска по расписанию (`cron.NOTIFY`) — в личку. Длинное обрезается: целиком
-    оно в панели по ссылке."""
+    """Итог запуска по расписанию (`cron.NOTIFY`). С `TG_NOTIFY_CHAT` — в топик задачи в
+    этой группе: топик привязан к её проекту и разговору, сообщение в нём продолжает его.
+    Без — в личку первому из `TG_ALLOWED_USER_ID`. Длинное обрезается: целиком оно в
+    панели по ссылке."""
     parts = render.split(text, render.LIMIT - 500)
     body = (f"📋 <b>{render.esc(name)}</b>\n{render.md(parts[0])}"
             + ("\n…" if len(parts) > 1 else ""))
     if (url := os.environ.get("WEB_SELF", "").strip().rstrip("/")) and sid:
         query = urlencode({"project": project, "session": sid})
         body += f'\n\n<a href="{html.escape(f"{url}/?{query}")}">разговор в панели</a>'
-    if not ALLOWED_IDS:
+    group = os.environ.get("TG_NOTIFY_CHAT", "").strip()
+    if not group:
+        if ALLOWED_IDS:
+            await _say(bot, ALLOWED_IDS[0], None, body)
         return
-    # Личка с владельцем — чат с тем же id.
+    thread = store.get(f"topic:{name}")
     try:
-        m = await bot.send_message(ALLOWED_IDS[0], body, parse_mode="HTML",
-                                   disable_web_page_preview=True)
-    except TelegramBadRequest:
-        m = await bot.send_message(ALLOWED_IDS[0], render.plain(body), disable_web_page_preview=True)
-    _remember(m, project, sid)
+        if not thread:
+            raise LookupError
+        await _say(bot, group, int(thread), body)
+    except (LookupError, TelegramBadRequest):
+        # Топика ещё нет или его удалили в клиенте — заводим заново.
+        thread = str((await bot.create_forum_topic(group, name)).message_thread_id)
+        store.put(f"topic:{name}", thread)
+        await _say(bot, group, int(thread), body)
+    store.put(f"{thread}:cwd", project)
+    if sid:
+        store.save_session(thread, project, sid)
+
+
+async def _say(bot: Bot, chat: int | str, thread: int | None, body: str) -> None:
+    try:
+        await bot.send_message(chat, body, message_thread_id=thread, parse_mode="HTML",
+                               disable_web_page_preview=True)
+    except TelegramBadRequest as err:
+        if "thread" in str(err).lower():
+            raise
+        await bot.send_message(chat, render.plain(body), message_thread_id=thread,
+                               disable_web_page_preview=True)
 
 
 async def _run(msg: Message, prompt: str, sc: str, live: Message | None) -> None:
     # Проект и сессию читаем после очереди, а не при постановке: пока промпт ждал,
     # мог смениться проект через /cd, а сессию мог завести предыдущий прогон.
-    # Ответ на сообщение задачи идёт в её разговор, мимо текущего проекта.
-    target = _reply_target(msg)
-    project = target["project"] if target else cwd(sc)
+    project = cwd(sc)
 
     with AUDIT.open("a") as f:
         f.write(f"{int(time.time())}\t{msg.from_user.id}\t{project}\t"
@@ -659,7 +663,7 @@ async def _run(msg: Message, prompt: str, sc: str, live: Message | None) -> None
     else:
         live = await send(msg, run.text())
 
-    session = target["session"] if target else store.session_of(sc, project)
+    session = store.session_of(sc, project)
     stream = runner.run(prompt, project, session, store.get("model"), scope=sc)
     # Ходов на один промпт бывает несколько: claude дожидается фоновой задачи и сам
     # начинает следующий ход с её результатом. Каждый ход — своё сообщение, потому что
@@ -720,9 +724,6 @@ async def _turn(msg: Message, stream, run: render.Run, live: Message | None,
     final, extra = run.parts()
     if final != last_text:
         await edit(live, final)
-    # Ответ в разговор из уведомления тоже запоминается: следующий ответ продолжит его же.
-    if sessions.task_of(project) or _reply_target(msg):
-        _remember(live, project, run.session_id)
     # Результат не влез в одно сообщение — досылаем продолжение отдельными.
     for chunk in extra:
         await send(msg, chunk)
