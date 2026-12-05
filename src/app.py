@@ -39,7 +39,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("claude_bot")
 
 TOKEN = os.environ["TG_BOT_TOKEN"]
-ALLOWED = {int(x) for x in os.environ.get("TG_ALLOWED_USER_ID", "").split(",") if x.strip()}
+# Первый в списке — владелец: ему уведомления задач. Остальные, например бот автоматизации, только пишут.
+ALLOWED_IDS = [int(x) for x in os.environ.get("TG_ALLOWED_USER_ID", "").split(",") if x.strip()]
+ALLOWED = set(ALLOWED_IDS)
 PROJECTS_DIR = sessions.PROJECTS_DIR
 AUDIT = Path(os.environ.get("AUDIT_LOG", "/data/audit.log"))
 INBOX = files.INBOX  # один каталог для файлов из Telegram и из браузера
@@ -629,14 +631,15 @@ async def notify(bot: Bot, name: str, text: str, project: str, sid: str | None) 
     if (url := os.environ.get("WEB_SELF", "").strip().rstrip("/")) and sid:
         query = urlencode({"project": project, "session": sid})
         body += f'\n\n<a href="{html.escape(f"{url}/?{query}")}">разговор в панели</a>'
-    # Личка с пользователем — чат с тем же id.
-    for chat in ALLOWED:
-        try:
-            m = await bot.send_message(chat, body, parse_mode="HTML",
-                                       disable_web_page_preview=True)
-        except TelegramBadRequest:
-            m = await bot.send_message(chat, render.plain(body), disable_web_page_preview=True)
-        _remember(m, project, sid)
+    if not ALLOWED_IDS:
+        return
+    # Личка с владельцем — чат с тем же id.
+    try:
+        m = await bot.send_message(ALLOWED_IDS[0], body, parse_mode="HTML",
+                                   disable_web_page_preview=True)
+    except TelegramBadRequest:
+        m = await bot.send_message(ALLOWED_IDS[0], render.plain(body), disable_web_page_preview=True)
+    _remember(m, project, sid)
 
 
 async def _run(msg: Message, prompt: str, sc: str, live: Message | None) -> None:

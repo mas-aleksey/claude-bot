@@ -34,3 +34,15 @@ def _no_root_only(monkeypatch):
     """У ассистента `ROOT_ONLY=1` в окружении: без этого тесты, запущенные в нём, видят
     один проект вместо списка и валятся пачкой. Кому он нужен, ставит его сам."""
     monkeypatch.delenv("ROOT_ONLY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_tasks(monkeypatch):
+    """У ассистента в окружении `TASKS_*`: без этого его папки задач попадают в списки
+    проектов, а `TASKS_ANTHROPIC_*` — в окружение контейнера задачи. Кому нужно, ставит сам."""
+    import os
+
+    import sessions
+    monkeypatch.setattr(sessions, "TASKS_DIR", "")
+    for k in [k for k in os.environ if k.startswith("TASKS_")]:
+        monkeypatch.delenv(k)
