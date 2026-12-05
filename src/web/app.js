@@ -3240,6 +3240,13 @@ loadTree().then(() => {
   // где его оставили, — передавать нечего.
   const front = frontPane(panes, saved);
   if (front) raise(document.getElementById('pane-' + front.pane));
+  // Ссылка из уведомления бота (`notify`): `?project=…&session=…` открывает разговор
+  // окном. Адрес чистим сразу, иначе F5 открывал бы его снова.
+  const want = new URLSearchParams(location.search);
+  if (want.get('session')) {
+    addPane({ pane: uid(), project: want.get('project'), session: want.get('session'), next: 0 });
+    history.replaceState(null, '', location.pathname);
+  }
   tick();
 });
 setInterval(tick, 3000);

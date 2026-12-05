@@ -159,7 +159,7 @@ def test_toggle(schedule):
 
 
 def fake_launch(calls, gate):
-    def launch(pane, prompt, project, session_id, model, effort, tools):
+    def launch(pane, prompt, project, session_id, model, effort, tools, mode=None):
         calls.append({"pane": pane, "prompt": prompt, "project": project, "tools": tools})
         got = asyncio.get_running_loop().create_future()
         got.set_result("sid-1")
@@ -212,7 +212,7 @@ async def test_unknown_project_is_recorded(schedule):
 
 async def test_api(schedule, monkeypatch):
     async def fake_run(prompt, cwd, session_id=None, model=None, scope="0", effort=None,
-                       tools=None):
+                       tools=None, mode=None):
         assert scope == "web:cron-a" and tools == [] and session_id is None
         yield {"type": "system", "subtype": "init",
                "session_id": "11111111-2222-3333-4444-555555555555"}
@@ -249,3 +249,55 @@ async def test_api(schedule, monkeypatch):
         assert data["error"] and len(data["jobs"]) == 2
     finally:
         await c.close()
+
+
+async def test_check_and_notify(schedule, tmp_path, monkeypatch):
+    """Пустой check — ни модели, ни записи в истории; непустой едет в промпт, а итог
+    разговора — в notify. «-» в конце разговора — тишина."""
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi", "check": "x",
+                      "notify": True, "mode": "dontAsk"}])
+    out = {"text": ""}
+
+    async def fake_check(cmd, cwd):
+        return 0, out["text"]
+    monkeypatch.setattr(runner, "check", fake_check)
+    sent = []
+
+    async def fake_notify(*args):
+        sent.append(args)
+    monkeypatch.setattr(cron, "NOTIFY", fake_notify)
+    monkeypatch.setattr(sessions, "TRANSCRIPTS", tmp_path / "t")
+    project = str(tmp_path / "proj")
+    talk = tmp_path / "t" / sessions.slug(project) / "sid-1.jsonl"
+    talk.parent.mkdir(parents=True)
+    calls, gate = [], asyncio.Event()
+    gate.set()
+    job = cron.find("a")
+
+    assert cron.start(job, fake_launch(calls, gate)) == ""
+    await asyncio.gather(*cron._tasks)
+    assert calls == [] and cron.last("a") is None and sent == []
+
+    for said, expect in (("готово", "готово"), ("-", None)):
+        talk.write_text(json.dumps({"type": "assistant", "message": {
+            "content": [{"type": "text", "text": said}]}}) + "\n")
+        out["text"] = "новое письмо"
+        sent.clear()
+        assert cron.start(job, fake_launch(calls, gate)) == ""
+        await asyncio.gather(*cron._tasks)
+        assert calls[-1]["prompt"] == "hi\n\nновое письмо"
+        assert sent == ([("a", expect, project, "sid-1")] if expect else [])
+
+
+def test_project_of_task(tmp_path, monkeypatch):
+    """Строка расписания находит папку задачи по пути от `/projects`: `tasks/<имя>`."""
+    monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(sessions, "TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setenv("ROOT_ONLY", "1")
+    (tmp_path / "tasks" / "probe").mkdir(parents=True)
+    want = str(tmp_path / "tasks" / "probe")
+    assert cron.project_of("tasks/probe") == want == cron.project_of(want + "/")
+    assert cron.project_of("") == str(tmp_path)
+    for bad in ("tasks", "/etc", str(tmp_path / "nope")):
+        with pytest.raises(ValueError):
+            cron.project_of(bad)

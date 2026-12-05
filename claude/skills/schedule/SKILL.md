@@ -28,10 +28,13 @@ A JSON list. Only `name`, `cron` and `prompt` are required.
 | `name` | Latin letters, digits and `-`, up to 40 chars, unique |
 | `cron` | 5 fields: minute hour day month weekday. Numbers, `*`, `a-b`, `a,b`, `*/n`. No names like `mon` |
 | `prompt` | What the session gets as its first message. A skill call like `/digest` works |
-| `project` | Working directory: a path or a project name under `/projects`. Default — the first project |
+| `project` | Working directory: a path, a project name, or a path under `/projects` like `tasks/<name>`. A task folder (`TASKS_DIR/<name>`) runs in a one-off container with its own `.claude/settings.json`. Default — the first project |
 | `model`, `effort` | As in the panel. Default — the CLI's own |
 | `tools` | Omitted — everything, as usual. `[]` — no tools at all. A list — only those. Any `mcp__…` name keeps all MCP servers |
 | `enabled` | `false` pauses the job without deleting it |
+| `mode` | `dontAsk` or `bypassPermissions`. Default: `dontAsk` for a task folder, `bypassPermissions` otherwise |
+| `check` | Shell command run before the job. Empty output — the job is skipped without the model. Output is appended to the prompt. Non-zero exit — an error in history |
+| `notify` | `true` — the last message of the conversation goes to Telegram with a panel link; a reply to it continues the conversation. A last message of `-` stays silent |
 
 Time is the container's local time (`TZ`). If both day-of-month and weekday are set, either
 one matches, as in cron.

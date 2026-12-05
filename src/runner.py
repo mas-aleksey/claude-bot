@@ -8,12 +8,14 @@ import logging
 import os
 import pty
 import re
+import shlex
 import signal
 import subprocess
 import time
 from collections.abc import AsyncIterator
 
 import account
+import sessions
 import store
 from render import strip_ansi
 
@@ -27,7 +29,18 @@ SETTINGS = "/opt/claude/settings.json"
 # --mcp-config — the image's own MCP servers (the shared browser), added on top of the ones
 # the user registers through /mcp: without --strict-mcp-config the two lists merge.
 MCP = "/opt/claude/mcp.json"
-BASE = ["claude", "--permission-mode", "bypassPermissions", "--settings", SETTINGS]
+# Режим прав: задаче — `dontAsk` с правилами из её `--settings`, остальным — как было.
+# `bypassPermissions` у задачи — обучение: папка тогда монтируется на запись.
+MODES = ("dontAsk", "bypassPermissions")
+
+# Задача (`sessions.task_of`) идёт в одноразовом контейнере образа `TASKS_IMAGE`: видит
+# свою папку, свои транскрипты и `bin/` задач, и ничего из бота. Пути томов хостовые:
+# `-v` резолвит демон, а не этот контейнер, и вывести их сам бот не может.
+TASKS_HOST_DIR = os.environ.get("TASKS_HOST_DIR", "")
+TASKS_HOST_TRANSCRIPTS = os.environ.get("TASKS_HOST_TRANSCRIPTS", "")
+TASKS_IMAGE = os.environ.get("TASKS_IMAGE", "claude-bot:latest")
+# Сеть, DNS и прочее хостовое — строкой из compose инстанса: продукт про сети хоста не знает.
+TASKS_DOCKER_ARGS = os.environ.get("TASKS_DOCKER_ARGS", "")
 
 # Форма имени из списка инструментов: `Bash`, `WebFetch`, `mcp__playwright`. Значения идут
 # в argv без шелла, так что это гигиена, а не защита: незнакомое имя CLI просто не найдёт.
@@ -69,6 +82,75 @@ def tool_args(tools: list[str] | None) -> list[str]:
     if len(builtin) < len(tools):
         return [*args, "--mcp-config", MCP]
     return [*args, "--strict-mcp-config"]
+
+
+def task_env() -> dict[str, str]:
+    """Окружение задачи: `TASKS_ANTHROPIC_*` бота становятся её `ANTHROPIC_*` — свой ключ,
+    а не ключ бота. Больше из окружения бота в контейнер не едет ничего."""
+    return {k.removeprefix("TASKS_"): v for k, v in os.environ.items()
+            if k.startswith("TASKS_ANTHROPIC_")}
+
+
+def box(cwd: str, mode: str, entry: str) -> tuple[list[str], str]:
+    """Префикс `docker run` задачи с папкой `cwd` и имя контейнера.
+
+    Значения ключей в argv не попадают: `-e NAME` без значения docker берёт из окружения
+    своего клиента, его даёт `task_env`. `.env` папки читает тоже клиент.
+    """
+    task = os.path.basename(cwd)
+    name = f"task-{task}-{time.time_ns() // 1_000_000}"
+    slug = sessions.slug(cwd)
+    host = f"{TASKS_HOST_DIR}/{task}"
+    # Точка монтирования `state/` внутри папки `:ro` создаётся заранее: в read-only её
+    # уже не создать.
+    os.makedirs(f"{cwd}/state", exist_ok=True)
+    argv = ["docker", "run", "--rm", "-i", "--init", "--name", name,
+            *shlex.split(TASKS_DOCKER_ARGS),
+            "-v", f"{host}:{cwd}" + ("" if mode == "bypassPermissions" else ":ro"),
+            "-v", f"{host}/state:{cwd}/state",
+            "-v", f"{TASKS_HOST_DIR}/bin:/opt/tasks/bin:ro",
+            "-v", f"{TASKS_HOST_TRANSCRIPTS}/{slug}:/root/.claude/projects/{slug}",
+            "-w", cwd,
+            # root в контейнере: без этого claude отвергает bypassPermissions.
+            "-e", "IS_SANDBOX=1"]
+    for key in task_env():
+        argv += ["-e", key]
+    if os.path.isfile(f"{cwd}/.env"):
+        argv += ["--env-file", f"{cwd}/.env"]
+    return [*argv, "--entrypoint", entry, TASKS_IMAGE], name
+
+
+async def _rm(name: str) -> None:
+    """Снести контейнер задачи. SIGKILL убивает клиент `docker run`, а не контейнер:
+    без этого тот пережил бы и «стоп», и бота."""
+    proc = await asyncio.create_subprocess_exec(
+        "docker", "rm", "-f", name,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    await proc.wait()
+
+
+async def check(cmd: str, cwd: str, timeout: float = 300) -> tuple[int, str]:
+    """`check` строки расписания → (код, stdout; при ошибке — stderr). У задачи — в её
+    контейнере, с её ключами и `state/`, иначе `sh -c` в каталоге проекта."""
+    name = None
+    argv = ["sh", "-c", cmd]
+    if sessions.task_of(cwd):
+        head, name = box(cwd, "dontAsk", "sh")
+        argv = [*head, "-c", cmd]
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, env={**os.environ, **task_env()} if name else None)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except TimeoutError:
+        proc.kill()
+        if name:
+            await _rm(name)
+        return 124, f"дольше {timeout:.0f} с"
+    text = out if proc.returncode == 0 else err or out
+    return proc.returncode, text.decode("utf-8", "replace").strip()
+
+
 CONFIG = "/root/.claude.json"
 # Домен OAuth уже переезжал (claude.ai → claude.com), поэтому ловим по пути /oauth/,
 # а не по списку хостов. Проверено на 2.1.220: claude.com/cai/oauth/authorize?...
@@ -366,16 +448,26 @@ async def run(
     scope: str = "0",
     effort: str | None = None,
     tools: list[str] | None = None,
+    mode: str | None = None,
 ) -> AsyncIterator[dict]:
     """Событие за событием из `--output-format stream-json`.
 
     Служебные события бота отдаются с типом `_bot` — так вызывающему не нужен
-    второй канал под ошибки и код возврата. `tools` — см. `tool_args`.
+    второй канал под ошибки и код возврата. `tools` — см. `tool_args`, `mode` — `MODES`.
     """
     trust(cwd)
+    name = None
+    if sessions.task_of(cwd):
+        # Правила задачи — из её папки, а не общий `SETTINGS`: стиль ответа ей не нужен.
+        mode = mode or "dontAsk"
+        head, name = box(cwd, mode, "claude")
+        head += ["--permission-mode", mode, "--settings", f"{cwd}/.claude/settings.json"]
+    else:
+        head = ["claude", "--permission-mode", mode or "bypassPermissions",
+                "--settings", SETTINGS]
     # Промпт уходит в stdin, а не в argv: см. `Drain` — только в этом режиме процесс
     # переживает конец хода и доносит фоновые задачи до конца.
-    argv = [*BASE, *tool_args(tools), "-p", "--input-format", "stream-json",
+    argv = [*head, *tool_args(tools), "-p", "--input-format", "stream-json",
             "--output-format", "stream-json", "--verbose",
             # Следующий промпт предсказывает сам CLI отдельным запросом после хода:
             # событие `prompt_suggestion`, 2–12 слов, в транскрипт не попадает.
@@ -402,6 +494,7 @@ async def run(
         # Одно событие = одна строка, а в ней бывает целый файл. Дефолтные 64 KiB
         # роняют readline на `Separator is found, but chunk is longer than limit`.
         limit=16 * 1024 * 1024,
+        env={**os.environ, **task_env()} if name else None,
     )
     _runs[scope] = (proc, time.monotonic(), session_id)
     # Подсказка прошлого хода больше не про то, что сейчас происходит. У новой сессии
@@ -475,6 +568,10 @@ async def run(
             proc.stdin.close()
         if (entry := _runs.get(scope)) and entry[0] is proc:
             del _runs[scope]
+        # SIGTERM клиент `docker run` передаёт в контейнер и выходит с его кодом; минус —
+        # клиента убили сигналом, и контейнер остался жить.
+        if name and proc.returncode is not None and proc.returncode < 0:
+            await _rm(name)
 
 
 async def cancel(scope: str, queue: bool = True) -> tuple[bool, int]:

@@ -3,12 +3,14 @@
 import asyncio
 import contextlib
 import html
+import json
 import logging
 import os
 import shlex
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlencode
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
@@ -603,10 +605,46 @@ async def handle(msg: Message, prompt: str) -> None:
             await msg.answer(gone)
 
 
+def _remember(m: Message, project: str, sid: str | None) -> None:
+    """Ответ на сообщение `m` продолжит разговор `sid` задачи, а не текущий разговор чата."""
+    if sid:
+        store.put(f"reply:{m.chat.id}:{m.message_id}",
+                  json.dumps({"project": project, "session": sid}))
+
+
+def _reply_target(msg: Message) -> dict | None:
+    """Разговор задачи, если сообщение — ответ на её итог или на прошлый ответ в нём."""
+    r = msg.reply_to_message
+    saved = json.loads(store.get(f"reply:{msg.chat.id}:{r.message_id}") or "null") if r else None
+    # Папку задачи могли удалить: тогда это обычный промпт в текущий проект.
+    return saved if saved and Path(saved["project"]) in sessions.projects() else None
+
+
+async def notify(bot: Bot, name: str, text: str, project: str, sid: str | None) -> None:
+    """Итог запуска по расписанию (`cron.NOTIFY`) — в личку. Длинное обрезается: целиком
+    оно в панели по ссылке."""
+    parts = render.split(text, render.LIMIT - 500)
+    body = (f"📋 <b>{render.esc(name)}</b>\n{render.md(parts[0])}"
+            + ("\n…" if len(parts) > 1 else ""))
+    if (url := os.environ.get("WEB_SELF", "").strip().rstrip("/")) and sid:
+        query = urlencode({"project": project, "session": sid})
+        body += f'\n\n<a href="{html.escape(f"{url}/?{query}")}">разговор в панели</a>'
+    # Личка с пользователем — чат с тем же id.
+    for chat in ALLOWED:
+        try:
+            m = await bot.send_message(chat, body, parse_mode="HTML",
+                                       disable_web_page_preview=True)
+        except TelegramBadRequest:
+            m = await bot.send_message(chat, render.plain(body), disable_web_page_preview=True)
+        _remember(m, project, sid)
+
+
 async def _run(msg: Message, prompt: str, sc: str, live: Message | None) -> None:
     # Проект и сессию читаем после очереди, а не при постановке: пока промпт ждал,
     # мог смениться проект через /cd, а сессию мог завести предыдущий прогон.
-    project = cwd(sc)
+    # Ответ на сообщение задачи идёт в её разговор, мимо текущего проекта.
+    target = _reply_target(msg)
+    project = target["project"] if target else cwd(sc)
 
     with AUDIT.open("a") as f:
         f.write(f"{int(time.time())}\t{msg.from_user.id}\t{project}\t"
@@ -618,9 +656,8 @@ async def _run(msg: Message, prompt: str, sc: str, live: Message | None) -> None
     else:
         live = await send(msg, run.text())
 
-    stream = runner.run(
-        prompt, project, store.session_of(sc, project), store.get("model"), scope=sc
-    )
+    session = target["session"] if target else store.session_of(sc, project)
+    stream = runner.run(prompt, project, session, store.get("model"), scope=sc)
     # Ходов на один промпт бывает несколько: claude дожидается фоновой задачи и сам
     # начинает следующий ход с её результатом. Каждый ход — своё сообщение, потому что
     # первое к тому времени уехало вверх ленты и человек его уже прочитал.
@@ -680,6 +717,8 @@ async def _turn(msg: Message, stream, run: render.Run, live: Message | None,
     final, extra = run.parts()
     if final != last_text:
         await edit(live, final)
+    if sessions.task_of(project):
+        _remember(live, project, run.session_id)
     # Результат не влез в одно сообщение — досылаем продолжение отдельными.
     for chunk in extra:
         await send(msg, chunk)
@@ -728,6 +767,7 @@ async def main() -> None:
     await bot.set_my_commands(cmds)
     await bot.set_my_commands(cmds, scope=BotCommandScopeAllGroupChats())
     await mark_orphan(bot)
+    cron.NOTIFY = lambda *args: notify(bot, *args)
     if WEB_PORT:
         await webui.start(WEB_PORT)
     # Расписание — в процессе бота: запускает той же дорогой, что панель, и без бота ему

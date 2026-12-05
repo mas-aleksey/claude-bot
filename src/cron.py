@@ -12,6 +12,13 @@
 
 Обязательны `name`, `cron`, `prompt`. Время — локальное время контейнера (`TZ`).
 `tools`: нет ключа — все инструменты, `[]` — ни одного (см. `runner.tool_args`).
+`project` — путь, имя или путь от `/projects`; папка задачи (`tasks/<имя>`) идёт в контейнере.
+`mode` — `dontAsk` или `bypassPermissions` (`runner.MODES`), по умолчанию задаче первое,
+остальным второе.
+`check` — команда перед запуском, у задачи — в её контейнере. Пустой вывод — запуска нет и
+модель не тратится, непустой дописывается к промпту. Ненулевой код — ошибка запуска.
+`notify: true` — последнее сообщение разговора уходит в Telegram со ссылкой, ответ на него
+продолжает разговор. Сообщение «-» или пустое — тишина.
 
 Запуск идёт той же дорогой, что промпт из панели (`webui.launch`), в скоуп
 `web:cron-<name>`: прогон виден в `/api/status`, останавливается тем же «стоп», сессия
@@ -20,7 +27,7 @@
 Чего нет сознательно:
 - догона: бот лежал в нужную минуту — запуск пропал;
 - очереди: прошлый запуск задачи ещё идёт — новый пропускается, а не копится;
-- результата в Telegram: итог читается в сессии.
+- результата в Telegram без `notify`: итог читается в сессии.
 
 Битый файл не останавливает расписание: работает последняя исправная версия, ошибка видна
 во вкладке. Битая задача выключает только себя.
@@ -47,7 +54,8 @@ SCHEDULE = Path("/data/schedule.json")
 PANE = "cron-"
 NAME_RE = re.compile(r"[0-9a-zA-Z-]{1,40}\Z")
 FIELDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
-KEYS = {"name", "cron", "prompt", "project", "model", "effort", "tools", "enabled"}
+KEYS = {"name", "cron", "prompt", "project", "model", "effort", "tools", "enabled",
+        "mode", "check", "notify"}
 # Дальше этого `next_run` не ищет: `0 0 30 2 *` не наступит никогда, и без предела
 # поиск крутился бы бесконечно.
 HORIZON = timedelta(days=5 * 366)
@@ -140,6 +148,9 @@ class Job:
     effort: str | None = None
     tools: list[str] | None = None
     enabled: bool = True
+    mode: str | None = None
+    check: str | None = None
+    notify: bool = False
     spec: Spec | None = None
     error: str = ""
 
@@ -180,6 +191,13 @@ def _job(item: object, i: int, seen: set[str]) -> Job:
         job.enabled = item.get("enabled", True)
         if not isinstance(job.enabled, bool):
             raise ValueError("enabled — true или false")
+        job.mode = _opt_str(item, "mode")
+        if job.mode and job.mode not in runner.MODES:
+            raise ValueError(f"mode — одно из: {', '.join(runner.MODES)}")
+        job.check = _opt_str(item, "check")
+        job.notify = item.get("notify", False)
+        if not isinstance(job.notify, bool):
+            raise ValueError("notify — true или false")
     except ValueError as err:
         job.error = str(err)
     return job
@@ -248,13 +266,14 @@ def toggle(name: str) -> bool:
 
 
 def project_of(raw: str) -> str:
-    """Каталог запуска: путь или имя проекта из `/projects`. Пусто — тот же проект по
-    умолчанию, что у Telegram: первый в списке."""
+    """Каталог запуска: путь, имя или путь от `/projects` (`tasks/<имя>`). Пусто — тот же
+    проект по умолчанию, что у Telegram: первый в списке."""
     found = sessions.projects()
     if not raw:
         return str(found[0] if found else sessions.PROJECTS_DIR)
+    raw = raw.rstrip("/")
     for p in found:
-        if raw in (str(p), p.name):
+        if raw == p.name or str(p) in (raw, str(sessions.PROJECTS_DIR / raw)):
             return str(p)
     raise ValueError(f"нет такого проекта: {raw}")
 
@@ -280,6 +299,9 @@ def _record(name: str, rec: dict) -> None:
 # запустить два раньше, чем первый займёт очередь панели.
 _running: set[str] = set()
 _tasks: set[asyncio.Task] = set()
+# Куда слать итог при `notify`: `(задача, текст, проект, сессия)`. Ставит бот на старте —
+# Telegram живёт в нём, а не здесь. Пусто — слать некуда, тишина.
+NOTIFY = None
 
 
 def start(job: Job, launch) -> str:
@@ -301,10 +323,21 @@ def start(job: Job, launch) -> str:
 
 async def _fire(job: Job, project: str, launch) -> None:
     rec: dict = {"at": time.time(), "project": project}
-    _record(job.name, rec)
     try:
-        task, got, _ = launch(PANE + job.name, job.prompt, project, None,
-                              job.model, job.effort, job.tools)
+        prompt = job.prompt
+        if job.check:
+            rc, out = await runner.check(job.check, project)
+            if rc:
+                raise RuntimeError(f"check, код {rc}: {out[-2000:]}")
+            # Пустая проверка не трогает историю: раз в 15 минут она затёрла бы последний
+            # настоящий запуск.
+            if not out:
+                log.info("расписание: %s — check пуст, без запуска", job.name)
+                return
+            prompt += "\n\n" + out
+        _record(job.name, rec)
+        task, got, _ = launch(PANE + job.name, prompt, project, None,
+                              job.model, job.effort, job.tools, mode=job.mode)
         # Сессию пишем, как только она известна: вкладка даёт ссылку и на идущий прогон.
         if sid := await asyncio.shield(got):
             rec["session"] = sid
@@ -314,9 +347,26 @@ async def _fire(job: Job, project: str, launch) -> None:
         log.exception("расписание: запуск %s упал", job.name)
         rec["error"] = f"{type(err).__name__}: {err}"
     finally:
-        rec["end"] = time.time()
-        _record(job.name, rec)
+        if "error" in rec:
+            rec["end"] = time.time()
+            _record(job.name, rec)
         _running.discard(job.name)
+    if job.notify:
+        await _notify(job.name, rec, project)
+
+
+async def _notify(name: str, rec: dict, project: str) -> None:
+    sid = rec.get("session")
+    text = f"❌ {rec['error']}" if rec.get("error") else ""
+    if not text and sid:
+        path = sessions.TRANSCRIPTS / sessions.slug(project) / f"{sid}.jsonl"
+        text = await asyncio.to_thread(sessions.last_message, path) if path.exists() else ""
+    if NOTIFY is None or not text or text == "-":
+        return
+    try:
+        await NOTIFY(name, text, project, sid)
+    except Exception:
+        log.exception("расписание: notify %s не ушёл", name)
 
 
 def tick(now: datetime, launch) -> None:
@@ -354,6 +404,7 @@ def listing() -> dict:
         rows.append({"name": j.name, "cron": j.cron, "prompt": j.prompt,
                      "project": j.project, "model": j.model, "effort": j.effort,
                      "tools": j.tools, "enabled": j.enabled, "error": j.error,
+                     "mode": j.mode, "check": j.check, "notify": j.notify,
                      "next": nxt.timestamp() if nxt else None,
                      "last": last(j.name), "running": j.name in _running})
     return {"path": str(SCHEDULE), "exists": SCHEDULE.exists(), "error": error,

@@ -203,7 +203,8 @@ def _answered_locally(ev: dict) -> bool:
 
 async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
                  got: asyncio.Future, model: str | None = None, adopt: bool = False,
-                 effort: str | None = None, tools: list[str] | None = None) -> str:
+                 effort: str | None = None, tools: list[str] | None = None,
+                 mode: str | None = None) -> str:
     """Довести запуск до конца, ничего не рендеря: вывод claude сам пишет в транскрипт,
     а панель его тейлит. Наружу отдаём только первый session_id — панели нужно знать,
     какой файл читать, особенно когда сессия новая и id придумал claude.
@@ -228,7 +229,7 @@ async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
             # ровно то, ради чего делалась параллельность.
             async for ev in runner.run(prompt, project, session_id,
                                        model or store.get("model"), scope=scope,
-                                       effort=effort, tools=tools):
+                                       effort=effort, tools=tools, mode=mode):
                 if not got.done() and (sid := ev.get("session_id") or sid):
                     got.set_result(sid)
                 # Внятная причина приходит в `result`, а не в стоп-коде: лимит подписки,
@@ -270,7 +271,8 @@ async def _drive(scope: str, prompt: str, project: str, session_id: str | None,
 
 def launch(pane: str, prompt: str, project: str, session_id: str | None = None,
            model: str | None = None, effort: str | None = None,
-           tools: list[str] | None = None) -> tuple[asyncio.Task, asyncio.Future, int]:
+           tools: list[str] | None = None,
+           mode: str | None = None) -> tuple[asyncio.Task, asyncio.Future, int]:
     """Поставить промпт в панель `pane`: задача прогона, будущий id сессии и сколько
     запусков впереди. Одна дорога для панели и для расписания — поэтому плановый
     прогон виден в `/api/status` и останавливается тем же «стоп»."""
@@ -281,7 +283,7 @@ def launch(pane: str, prompt: str, project: str, session_id: str | None = None,
     # продолжается в фоне и виден ей через транскрипт.
     task = asyncio.create_task(_drive(scope, prompt, project, session_id, got, model,
                                       adopt=bool(queued) and session_id is None,
-                                      effort=effort, tools=tools))
+                                      effort=effort, tools=tools, mode=mode))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return task, got, queued

@@ -29,12 +29,39 @@ def projects() -> list[Path]:
     CLAUDE.md claude подгружает сам, когда трогает файлы там. Выбирать проект перед
     каждой новой сессией незачем там, где проекты — не отдельные репо, а разделы одной
     жизни: так у ассистента.
+
+    Папки задач (`tasks`) идут в конце списка при любом режиме.
     """
     if not PROJECTS_DIR.is_dir():
         return []
     if os.environ.get("ROOT_ONLY"):
-        return [PROJECTS_DIR]
-    return sorted(p for p in PROJECTS_DIR.iterdir() if p.is_dir())
+        return [PROJECTS_DIR, *tasks()]
+    return sorted(p for p in PROJECTS_DIR.iterdir()
+                  if p.is_dir() and str(p) != TASKS_DIR) + tasks()
+
+
+# Задачи: каждая папка `TASKS_DIR/<имя>` — свой проект, и идёт она не в процессе бота, а
+# в одноразовом контейнере (`runner.box`). Пусто — задач нет. Имя только латиницей:
+# claude заменяет в slug транскриптов кириллицу дефисами, и две задачи легли бы в один
+# каталог. `bin` — общие скрипты задач, а не задача.
+TASKS_DIR = os.environ.get("TASKS_DIR", "")
+TASK_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
+
+
+def task_of(cwd: str) -> str | None:
+    """Имя задачи, если `cwd` — папка задачи, иначе None."""
+    path = Path(cwd)
+    if (TASKS_DIR and path.parent == Path(TASKS_DIR) and TASK_RE.match(path.name)
+            and path.name != "bin"):
+        return path.name
+    return None
+
+
+def tasks() -> list[Path]:
+    root = Path(TASKS_DIR)
+    if not TASKS_DIR or not root.is_dir():
+        return []
+    return sorted(p for p in root.iterdir() if p.is_dir() and task_of(str(p)))
 
 
 def slug(cwd: str) -> str:

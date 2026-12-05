@@ -410,3 +410,43 @@ async def test_login_is_one_per_instance(monkeypatch):
     assert runner.login_owner() == "", "код отдан — входа больше нет"
     assert await runner.login_submit("123") is None
     assert runner.login_cancel() is False
+
+
+def test_box(tmp_path, monkeypatch):
+    """Контейнер задачи: своя папка `:ro`, `state/` на запись, только свой каталог
+    транскриптов, из окружения бота — только `TASKS_ANTHROPIC_*`, и без значений в argv."""
+    import sessions
+    monkeypatch.setattr(sessions, "TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "TASKS_HOST_DIR", "/host/tasks")
+    monkeypatch.setattr(runner, "TASKS_HOST_TRANSCRIPTS", "/host/claude/projects")
+    monkeypatch.setattr(runner, "TASKS_DOCKER_ARGS", "--network tasks_net --dns 1.1.1.1")
+    monkeypatch.setenv("TASKS_ANTHROPIC_API_KEY", "secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bot-own")
+    cwd = str(tmp_path / "parcels")
+    (tmp_path / "parcels").mkdir()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "Почта").mkdir()
+    assert sessions.task_of(cwd) == "parcels"
+    assert sessions.task_of(str(tmp_path / "bin")) is None
+    assert sessions.tasks() == [tmp_path / "parcels"]
+
+    argv, name = runner.box(cwd, "dontAsk", "claude")
+    slug = sessions.slug(cwd)
+    assert argv[:2] == ["docker", "run"] and argv[-3:] == ["--entrypoint", "claude",
+                                                           runner.TASKS_IMAGE]
+    assert name.startswith("task-parcels-") and argv[argv.index("--name") + 1] == name
+    vols = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
+    assert vols == [f"/host/tasks/parcels:{cwd}:ro",
+                    f"/host/tasks/parcels/state:{cwd}/state",
+                    "/host/tasks/bin:/opt/tasks/bin:ro",
+                    f"/host/claude/projects/{slug}:/root/.claude/projects/{slug}"]
+    envs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert envs == ["IS_SANDBOX=1", "ANTHROPIC_API_KEY"]
+    assert runner.task_env() == {"ANTHROPIC_API_KEY": "secret"}
+    assert "secret" not in " ".join(argv) and "--env-file" not in argv
+    assert "tasks_net" in argv and (tmp_path / "parcels" / "state").is_dir()
+
+    (tmp_path / "parcels" / ".env").write_text("X=1\n")
+    argv, _ = runner.box(cwd, "bypassPermissions", "sh")
+    assert f"/host/tasks/parcels:{cwd}" in argv and argv[argv.index("--env-file") + 1] == \
+        f"{cwd}/.env"
