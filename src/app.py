@@ -720,7 +720,8 @@ async def _turn(msg: Message, stream, run: render.Run, live: Message | None,
     final, extra = run.parts()
     if final != last_text:
         await edit(live, final)
-    if sessions.task_of(project):
+    # Ответ в разговор из уведомления тоже запоминается: следующий ответ продолжит его же.
+    if sessions.task_of(project) or _reply_target(msg):
         _remember(live, project, run.session_id)
     # Результат не влез в одно сообщение — досылаем продолжение отдельными.
     for chunk in extra:
