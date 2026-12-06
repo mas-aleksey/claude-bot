@@ -450,3 +450,51 @@ def test_box(tmp_path, monkeypatch):
     argv, _ = runner.box(cwd, "bypassPermissions", "sh")
     assert f"/host/tasks/parcels:{cwd}" in argv and argv[argv.index("--env-file") + 1] == \
         f"{cwd}/.env"
+
+
+@pytest.mark.parametrize("mode, ro, perm, edit", [
+    (None, True, "dontAsk", False),                  # расписание: только правила задачи
+    (runner.EDIT, False, "dontAsk", True),           # панель: плюс свои *.md, папка на запись
+    ("bypassPermissions", False, "bypassPermissions", False),
+])
+async def test_task_mode_argv(tmp_path, monkeypatch, mode, ro, perm, edit):
+    """Права задачи по тому, кто запустил. Правка `*.md` — только из панели, где
+    человек видит вызовы: из расписания она осталась бы во всех следующих запусках."""
+    import sessions
+    monkeypatch.setattr(sessions, "TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "TASKS_HOST_DIR", "/host/tasks")
+    cwd = str(tmp_path / "mailbox")
+    (tmp_path / "mailbox").mkdir()
+    seen = {}
+
+    async def fake_exec(*argv, **kw):
+        seen["argv"] = argv
+        return _Proc([b'{"type": "result"}\n'])
+
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(runner, "trust", lambda cwd: None)
+    monkeypatch.setattr(runner, "_runs", {})
+    await asyncio.wait_for(anext(runner.run("x", cwd, scope="web:1", mode=mode)), 1)  # _Proc дальше молчит
+    argv = list(seen["argv"])
+    assert (f"/host/tasks/mailbox:{cwd}:ro" in argv) == ro
+    assert argv[argv.index("--permission-mode") + 1] == perm
+    assert ("--allowedTools" in argv) == edit
+    if edit:
+        assert argv[argv.index("--allowedTools") + 1] == f"Edit(/{cwd}/*.md)"
+
+
+async def test_edit_mode_outside_tasks_is_plain(tmp_path, monkeypatch):
+    """Панель шлёт `EDIT` в любой проект. Вне задач это обычный запуск без правил."""
+    seen = {}
+
+    async def fake_exec(*argv, **kw):
+        seen["argv"] = argv
+        return _Proc([b'{"type": "result"}\n'])
+
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(runner, "trust", lambda cwd: None)
+    monkeypatch.setattr(runner, "_runs", {})
+    await asyncio.wait_for(anext(runner.run("x", str(tmp_path), scope="web:1", mode=runner.EDIT)), 1)  # _Proc дальше молчит
+    argv = list(seen["argv"])
+    assert argv[0] == "claude" and "--allowedTools" not in argv
+    assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"

@@ -55,7 +55,7 @@ def fake_run(monkeypatch):
              tools=None, mode=None):
         calls.append({"prompt": prompt, "cwd": cwd, "session_id": session_id,
                       "scope": scope, "model": model, "effort": effort,
-                      "tools": tools})
+                      "tools": tools, "mode": mode})
         yield {"type": "system", "subtype": "init", "session_id": "11111111-2222-3333-4444-555555555555"}
         yield {"type": "result", "result": "готово"}
 
@@ -76,6 +76,7 @@ async def test_prompt_starts_run_and_returns_session(client, fake_run, tmp_path)
     assert fake_run[0]["cwd"] == str(tmp_path / "proj")
     assert fake_run[0]["scope"] == "web:pane-1"     # скоуп панели, не общий слот
     assert fake_run[0]["session_id"] is None        # новая сессия
+    assert fake_run[0]["mode"] == runner.EDIT       # человек в панели: задача правит свои .md
 
 
 async def test_prompt_resumes_given_session(client, fake_run, tmp_path):

@@ -32,6 +32,10 @@ MCP = "/opt/claude/mcp.json"
 # Режим прав: задаче — `dontAsk` с правилами из её `--settings`, остальным — как было.
 # `bypassPermissions` у задачи — обучение: папка тогда монтируется на запись.
 MODES = ("dontAsk", "bypassPermissions")
+# Ход из панели: человек видит каждый вызов, и задача может поправить свои промпты —
+# `*.md` в корне папки, папка на запись. Остальное по её правилам. Расписанию этот режим
+# не дан: правка без человека осталась бы во всех следующих запусках.
+EDIT = "edit"
 
 # Задача (`sessions.task_of`) идёт в одноразовом контейнере образа `TASKS_IMAGE`: видит
 # свою папку, свои транскрипты и `bin/` задач, и ничего из бота. Пути томов хостовые:
@@ -106,7 +110,7 @@ def box(cwd: str, mode: str, entry: str) -> tuple[list[str], str]:
     os.makedirs(f"{cwd}/state", exist_ok=True)
     argv = ["docker", "run", "--rm", "-i", "--init", "--name", name,
             *shlex.split(TASKS_DOCKER_ARGS),
-            "-v", f"{host}:{cwd}" + ("" if mode == "bypassPermissions" else ":ro"),
+            "-v", f"{host}:{cwd}" + ("" if mode in ("bypassPermissions", EDIT) else ":ro"),
             "-v", f"{host}/state:{cwd}/state",
             "-v", f"{TASKS_HOST_DIR}/bin:/opt/tasks/bin:ro",
             "-v", f"{TASKS_HOST_TRANSCRIPTS}/{slug}:/root/.claude/projects/{slug}",
@@ -461,9 +465,14 @@ async def run(
         # Правила задачи — из её папки, а не общий `SETTINGS`: стиль ответа ей не нужен.
         mode = mode or "dontAsk"
         head, name = box(cwd, mode, "claude")
-        head += ["--permission-mode", mode, "--settings", f"{cwd}/.claude/settings.json"]
+        head += ["--permission-mode", "dontAsk" if mode == EDIT else mode,
+                 "--settings", f"{cwd}/.claude/settings.json"]
+        if mode == EDIT:
+            # `*` не идёт в подпапки: `.py`, `.claude/` и `.env` закрыты. Правило Edit
+            # покрывает и Write — проверено на 2.1.329.
+            head += ["--allowedTools", f"Edit(/{cwd}/*.md)"]
     else:
-        head = ["claude", "--permission-mode", mode or "bypassPermissions",
+        head = ["claude", "--permission-mode", mode if mode in MODES else "bypassPermissions",
                 "--settings", SETTINGS]
     # Промпт уходит в stdin, а не в argv: см. `Drain` — только в этом режиме процесс
     # переживает конец хода и доносит фоновые задачи до конца.

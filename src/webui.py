@@ -528,7 +528,9 @@ async def api_prompt(req: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=str(err)) from err
     project = _project(data.get("project") or "")
 
-    _, got, queued = launch(pane, prompt, project, session_id, model, effort, tools)
+    # Человек в панели: задача может поправить свои `*.md`, см. `runner.EDIT`.
+    _, got, queued = launch(pane, prompt, project, session_id, model, effort, tools,
+                            mode=runner.EDIT)
     if queued:
         # Ждать нечего: прогон начнётся после предыдущего, а id новой сессии панель
         # подберёт из /api/status по своему скоупу — в том числе после F5.
