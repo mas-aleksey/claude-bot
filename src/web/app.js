@@ -773,19 +773,14 @@ function wireGrab(p, el, node, edge) {
     // зато молча писал новые `c`/`r` в панель, и перекос вылезал на большом экране.
     // Проверяем в момент жеста, а не при создании: окно поворачивают и меняют размер.
     if (NARROW.matches) return;
-    // Цель запоминаем сейчас: `setPointerCapture` ниже переносит все последующие события
-    // на сам заголовок, и в pointerup `ev.target` — уже он, а не то, по чему нажали.
-    const hit = e.target;
     e.preventDefault();
     node.setPointerCapture(e.pointerId);
     focus(el);
     if (!edge) node.classList.add('moving');
     const from = { x: e.clientX, y: e.clientY, c: p.c, r: p.r, w: p.w, h: p.h };
     const step = { x: colStep(), y: rowStep() };
-    let moved = false;
 
     node.onpointermove = (ev) => {
-      if (Math.abs(ev.clientX - from.x) > 3 || Math.abs(ev.clientY - from.y) > 3) moved = true;
       const dc = Math.round((ev.clientX - from.x) / step.x);
       const dr = Math.round((ev.clientY - from.y) / step.y);
       if (!edge) {
@@ -798,14 +793,9 @@ function wireGrab(p, el, node, edge) {
       applyGeom(p);  // панель переставляется по клеткам сразу, а не после отпускания
     };
 
-    node.onpointerup = node.onpointercancel = (ev) => {
+    node.onpointerup = node.onpointercancel = () => {
       node.onpointermove = null;
       node.classList.remove('moving');
-      // Заголовок — и ручка переноса, и кнопка. Отличаем одно от другого по факту
-      // движения: `preventDefault` выше съедает click, поэтому своего события тут нет.
-      // На узком экране перенос отключён целиком, и туда приходит обычный click.
-      if (!moved && ev?.type === 'pointerup' && hit.closest('.who'))
-        node.dispatchEvent(new CustomEvent('titletap', { bubbles: true }));
       // Окно подвинули руками — возвращать из разворота уже некуда.
       if (p.prev) { p.prev = null; drawZoom(p); }
       save();
@@ -876,8 +866,9 @@ function closePane(p) {
 }
 
 // Обвязка окна, общая у сессии и файла: секция, шапка с кнопками раскладки и закрытия,
-// тап по заголовку. Слева в шапке и само тело у них свои. `onTitle` — что делает
-// заголовок: у сессии переименование, у файла копирование пути. Обработчики кнопок
+// кнопка у заголовка. Слева в шапке и само тело у них свои. `onTitle` — что делает
+// кнопка: у сессии переименование, у файла копирование пути. Сам заголовок на тап не
+// отвечает: он же ручка переноса, и случайный тап открывал prompt. Обработчики кнопок
 // раскладки вешает `wirePane`, закрытие — вызывающий: у файла оно спрашивает о правках.
 function paneShell(p, left, right, body, onTitle) {
   $('empty').hidden = true;
@@ -892,9 +883,7 @@ function paneShell(p, left, right, body, onTitle) {
       ${right}
     </header>${body}`;
   $('panes').append(el);
-  el.addEventListener('titletap', onTitle);
   el.querySelector('.ren').onclick = onTitle;
-  el.querySelector('.who').onclick = () => { if (NARROW.matches) onTitle(); };
   return el;
 }
 
