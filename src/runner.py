@@ -13,6 +13,7 @@ import signal
 import subprocess
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import account
 import sessions
@@ -36,6 +37,17 @@ MODES = ("dontAsk", "bypassPermissions")
 # `*.md` в корне папки, папка на запись. Остальное по её правилам. Расписанию этот режим
 # не дан: правка без человека осталась бы во всех следующих запусках.
 EDIT = "edit"
+# Свои права задача узнаёт только по отказу и в разговоре гадает о них по прошлым ошибкам.
+# Строка в системном промпте называет их заранее.
+RIGHTS = {
+    "dontAsk": "Права этого запуска: читать свою папку, писать только в `state/`. Свои `*.md`, "
+               "`*.py` и `.claude/` не правь, папка только на чтение. Нашёл ошибку в своих "
+               "правилах — предложи правку текстом в ответе.",
+    EDIT: "Права этого запуска: пишет человек в панели. Можно править `*.md` в корне своей "
+          "папки и файлы в `state/`. `*.py`, `.claude/`, `.env` и подпапки закрыты, Bash — "
+          "только команды из `.claude/settings.json`. Git в контейнере нет, коммитит человек.",
+    "bypassPermissions": "Права этого запуска: обучение, папка на запись, разрешено всё.",
+}
 
 # Задача (`sessions.task_of`) идёт в одноразовом контейнере образа `TASKS_IMAGE`: видит
 # свою папку, свои транскрипты и `bin/` задач, и ничего из бота. Пути томов хостовые:
@@ -122,6 +134,15 @@ def box(cwd: str, mode: str, entry: str) -> tuple[list[str], str]:
     if os.path.isfile(f"{cwd}/.env"):
         argv += ["--env-file", f"{cwd}/.env"]
     return [*argv, "--entrypoint", entry, TASKS_IMAGE], name
+
+
+def own(cwd: str) -> None:
+    """`*.md`, записанные задачей из панели, — владельцу папки. В контейнере пишет root,
+    и без этого на хосте файл уже не поправить."""
+    st = os.stat(cwd)
+    for f in Path(cwd).glob("*.md"):
+        if f.stat().st_uid != st.st_uid:
+            os.chown(f, st.st_uid, st.st_gid)
 
 
 async def _rm(name: str) -> None:
@@ -471,6 +492,7 @@ async def run(
             # `*` не идёт в подпапки: `.py`, `.claude/` и `.env` закрыты. Правило Edit
             # покрывает и Write — проверено на 2.1.329.
             head += ["--allowedTools", f"Edit(/{cwd}/*.md)"]
+        head += ["--append-system-prompt", RIGHTS[mode]]
     else:
         head = ["claude", "--permission-mode", mode if mode in MODES else "bypassPermissions",
                 "--settings", SETTINGS]
@@ -581,6 +603,8 @@ async def run(
         # клиента убили сигналом, и контейнер остался жить.
         if name and proc.returncode is not None and proc.returncode < 0:
             await _rm(name)
+        if name and mode == EDIT:
+            own(cwd)
 
 
 async def cancel(scope: str, queue: bool = True) -> tuple[bool, int]:

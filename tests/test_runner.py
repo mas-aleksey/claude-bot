@@ -481,6 +481,20 @@ async def test_task_mode_argv(tmp_path, monkeypatch, mode, ro, perm, edit):
     assert ("--allowedTools" in argv) == edit
     if edit:
         assert argv[argv.index("--allowedTools") + 1] == f"Edit(/{cwd}/*.md)"
+    # Права названы в системном промпте: иначе задача о них только гадает.
+    assert argv[argv.index("--append-system-prompt") + 1] == runner.RIGHTS[mode or "dontAsk"]
+
+
+def test_own_returns_md_to_folder_owner(tmp_path):
+    """Root в контейнере пишет `*.md` от себя. После хода из панели файл снова
+    принадлежит владельцу папки, остальное не трогается."""
+    import os
+    os.chown(tmp_path, 1000, 1000)
+    for n in ("CLAUDE.md", "a.py"):
+        (tmp_path / n).write_text("x")
+    runner.own(str(tmp_path))
+    assert (tmp_path / "CLAUDE.md").stat().st_uid == 1000
+    assert (tmp_path / "a.py").stat().st_uid == 0
 
 
 async def test_edit_mode_outside_tasks_is_plain(tmp_path, monkeypatch):
