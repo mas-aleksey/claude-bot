@@ -290,6 +290,46 @@ async def test_check_and_notify(schedule, tmp_path, monkeypatch):
         assert sent == ([("a", expect, project, "sid-1")] if expect else [])
 
 
+async def test_failed_run_keeps_check_output(schedule, monkeypatch):
+    """Check уже отметил вывод увиденным. Упал запуск — вывод едет в следующий вместе с
+    новым, даже при пустом check. Удачный запуск его забывает. После `TRIES` неудач вывод
+    уходит в уведомление как есть и больше не повторяется."""
+    write(schedule, [{"name": "a", "cron": "* * * * *", "prompt": "hi", "check": "x",
+                      "notify": True}])
+    outs = iter(["письмо 1", "письмо 2", "", "", "письмо 3", "письмо 4", ""])
+    errors = iter(["лимит", "лимит", "лимит", "", "лимит", ""])
+
+    async def fake_check(cmd, cwd):
+        return 0, next(outs)
+    monkeypatch.setattr(runner, "check", fake_check)
+    sent = []
+
+    async def fake_notify(name, text, project, sid):
+        sent.append(text)
+    monkeypatch.setattr(cron, "NOTIFY", fake_notify)
+    calls = []
+
+    def launch(pane, prompt, *args, **kw):
+        # Хранится до запуска: рестарт бота посреди прогона ошибки не даст.
+        assert store.get(cron._held_key("a"))
+        calls.append(prompt.removeprefix("hi\n\n"))
+        got = asyncio.get_running_loop().create_future()
+        got.set_result(None)
+
+        async def run():
+            return next(errors)
+        return asyncio.create_task(run()), got, 0
+
+    for _ in range(7):
+        assert cron.start(cron.find("a"), launch) == ""
+        await asyncio.gather(*cron._tasks)
+    both = "письмо 1\n\nписьмо 2"
+    assert calls == ["письмо 1", both, both, "письмо 3", "письмо 4", "письмо 4"]
+    assert len(sent) == 4 and sent[0].endswith("попытка 1 из 3.")
+    assert "больше не повторю" in sent[2] and sent[2].endswith(both)
+    assert store.get(cron._held_key("a")) is None
+
+
 def test_project_of_task(tmp_path, monkeypatch):
     """Строка расписания находит папку задачи по пути от `/projects`: `tasks/<имя>`."""
     monkeypatch.setattr(sessions, "PROJECTS_DIR", tmp_path)
@@ -333,3 +373,7 @@ def test_notify_topic(monkeypatch):
     asyncio.run(app.notify(Bot(), "probe", "итог", "/p/tasks/probe", "sid-2"))
     assert made == ["probe", "probe"] and sent[-1] == ("-100", 42)
     assert store.session_of("42", "/p/tasks/probe") == "sid-2"
+    # Длинный итог — сводка — уходит целиком, несколькими сообщениями в тот же топик.
+    sent.clear()
+    asyncio.run(app.notify(Bot(), "probe", "строка сводки\n" * 600, "/p/tasks/probe", "sid-3"))
+    assert len(sent) > 1 and set(sent) == {("-100", 42)}

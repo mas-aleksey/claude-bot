@@ -33,7 +33,7 @@ A JSON list. Only `name`, `cron` and `prompt` are required.
 | `tools` | Omitted — everything, as usual. `[]` — no tools at all. A list — only those. Any `mcp__…` name keeps all MCP servers |
 | `enabled` | `false` pauses the job without deleting it |
 | `mode` | `dontAsk` or `bypassPermissions`. Default: `dontAsk` for a task folder, `bypassPermissions` otherwise |
-| `check` | Shell command run before the job. Empty output — the job is skipped without the model. Output is appended to the prompt. Non-zero exit — an error in history |
+| `check` | Shell command run before the job. Empty output — the job is skipped without the model. Output is appended to the prompt. Non-zero exit — an error in history. A failed run keeps the output and hands it to the next run, up to 3 runs, then sends it in the notification as is |
 | `notify` | `true` — the last message of the conversation goes to Telegram with a panel link: to the job's topic in the `TG_NOTIFY_CHAT` group, where any message continues the conversation, or else to the first id of `TG_ALLOWED_USER_ID`. A last message of `-` stays silent |
 
 Time is the container's local time (`TZ`). If both day-of-month and weekday are set, either

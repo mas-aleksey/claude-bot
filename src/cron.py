@@ -17,6 +17,8 @@
 остальным второе.
 `check` — команда перед запуском, у задачи — в её контейнере. Пустой вывод — запуска нет и
 модель не тратится, непустой дописывается к промпту. Ненулевой код — ошибка запуска.
+Вывод хранится до удачного запуска: упал запуск или бот перезапустился посреди него — вывод
+едет в промпт следующего вместе с новым, не больше `TRIES` раз.
 `notify: true` — последнее сообщение разговора уходит в Telegram со ссылкой, ответ на него
 продолжает разговор. Сообщение «-» или пустое — тишина.
 
@@ -295,6 +297,17 @@ def _record(name: str, rec: dict) -> None:
     store.put(_key(name), json.dumps(rec, ensure_ascii=False))
 
 
+# Вывод check, с которым запуск ещё не прошёл: `{"text", "tries"}`. Проверка уже отметила
+# его увиденным, и без этого упавший запуск терял бы письма навсегда. Ограничение попыток —
+# чтобы вывод, на котором модель падает всегда, не крутился вечно: после последней он уходит
+# в уведомление как есть.
+TRIES = 3
+
+
+def _held_key(name: str) -> str:
+    return f"cron:{name}:held"  # в имени задачи двоеточия нет, с `_key` не пересечётся
+
+
 # Задачи, чей запуск идёт: ставится до старта прогона, иначе двойной клик по «▶» успел бы
 # запустить два раньше, чем первый займёт очередь панели.
 _running: set[str] = set()
@@ -323,17 +336,23 @@ def start(job: Job, launch) -> str:
 
 async def _fire(job: Job, project: str, launch) -> None:
     rec: dict = {"at": time.time(), "project": project}
+    held = None
     try:
         prompt = job.prompt
         if job.check:
             rc, out = await runner.check(job.check, project)
             if rc:
                 raise RuntimeError(f"check, код {rc}: {out[-2000:]}")
+            kept = json.loads(store.get(_held_key(job.name)) or "null") or {"text": "", "tries": 0}
+            out = "\n\n".join(t for t in (kept["text"], out) if t)
             # Пустая проверка не трогает историю: раз в 15 минут она затёрла бы последний
             # настоящий запуск.
             if not out:
                 log.info("расписание: %s — check пуст, без запуска", job.name)
                 return
+            # До запуска, а не после ошибки: рестарт бота посреди прогона ошибки не даст.
+            held = {"text": out, "tries": kept["tries"] + 1}
+            store.put(_held_key(job.name), json.dumps(held, ensure_ascii=False))
             prompt += "\n\n" + out
         _record(job.name, rec)
         task, got, _ = launch(PANE + job.name, prompt, project, None,
@@ -351,13 +370,21 @@ async def _fire(job: Job, project: str, launch) -> None:
             rec["end"] = time.time()
             _record(job.name, rec)
         _running.discard(job.name)
+    note = ""
+    if held and (not rec.get("error") or held["tries"] >= TRIES):
+        store.put(_held_key(job.name), None)
+        if rec.get("error"):
+            log.warning("расписание: %s — вывод check сброшен после %d попыток", job.name, TRIES)
+            note = f"Вывод проверки не разобран за {TRIES} запуска, больше не повторю:\n\n{held['text']}"
+    elif held:
+        note = f"Вывод проверки сохранён и уйдёт со следующим запуском, попытка {held['tries']} из {TRIES}."
     if job.notify:
-        await _notify(job.name, rec, project)
+        await _notify(job.name, rec, project, note)
 
 
-async def _notify(name: str, rec: dict, project: str) -> None:
+async def _notify(name: str, rec: dict, project: str, note: str = "") -> None:
     sid = rec.get("session")
-    text = f"❌ {rec['error']}" if rec.get("error") else ""
+    text = f"❌ {rec['error']}" + (f"\n\n{note}" if note else "") if rec.get("error") else ""
     if not text and sid:
         path = sessions.TRANSCRIPTS / sessions.slug(project) / f"{sid}.jsonl"
         text = await asyncio.to_thread(sessions.last_message, path) if path.exists() else ""
