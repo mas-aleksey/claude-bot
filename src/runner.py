@@ -107,15 +107,16 @@ def task_env() -> dict[str, str]:
             if k.startswith("TASKS_ANTHROPIC_")}
 
 
-def box(cwd: str, mode: str, entry: str) -> tuple[list[str], str]:
+def box(cwd: str, mode: str, entry: str, job: str = "") -> tuple[list[str], str]:
     """Префикс `docker run` задачи с папкой `cwd` и имя контейнера.
 
     Значения ключей в argv не попадают: `-e NAME` без значения docker берёт из окружения
     своего клиента, его даёт `task_env`. `.env` папки читает тоже клиент.
     """
     task = os.path.basename(cwd)
-    # Суффикс случайный: задачи одной папки по расписанию стартуют в одну миллисекунду.
-    name = f"task-{task}-{time.time_ns() // 1_000_000}-{os.urandom(2).hex()}"
+    # Имя задачи расписания, а не папки: задачи одной папки стартуют в одну миллисекунду.
+    # Дважды одну задачу не пускает `cron.start`.
+    name = f"task-{job or task}-{time.time_ns() // 1_000_000}"
     slug = sessions.slug(cwd)
     host = f"{TASKS_HOST_DIR}/{task}"
     # Точка монтирования `state/` внутри папки `:ro` создаётся заранее: в read-only её
@@ -155,13 +156,13 @@ async def _rm(name: str) -> None:
     await proc.wait()
 
 
-async def check(cmd: str, cwd: str, timeout: float = 300) -> tuple[int, str]:
+async def check(cmd: str, cwd: str, timeout: float = 300, job: str = "") -> tuple[int, str]:
     """`check` строки расписания → (код, stdout; при ошибке — stderr). У задачи — в её
     контейнере, с её ключами и `state/`, иначе `sh -c` в каталоге проекта."""
     name = None
     argv = ["sh", "-c", cmd]
     if sessions.task_of(cwd):
-        head, name = box(cwd, "dontAsk", "sh")
+        head, name = box(cwd, "dontAsk", "sh", job)
         argv = [*head, "-c", cmd]
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,

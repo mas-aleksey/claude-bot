@@ -435,6 +435,7 @@ def test_box(tmp_path, monkeypatch):
     assert argv[:2] == ["docker", "run"] and argv[-3:] == ["--entrypoint", "claude",
                                                            runner.TASKS_IMAGE]
     assert name.startswith("task-parcels-") and argv[argv.index("--name") + 1] == name
+    assert runner.box(cwd, "dontAsk", "sh", "parcels-dhl")[1].startswith("task-parcels-dhl-")
     vols = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
     assert vols == [f"/host/tasks/parcels:{cwd}:ro",
                     f"/host/tasks/parcels/state:{cwd}/state",

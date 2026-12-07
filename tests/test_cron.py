@@ -259,7 +259,7 @@ async def test_check_and_notify(schedule, tmp_path, monkeypatch):
                       "notify": True, "mode": "dontAsk"}])
     out = {"text": ""}
 
-    async def fake_check(cmd, cwd):
+    async def fake_check(cmd, cwd, job=""):
         return 0, out["text"]
     monkeypatch.setattr(runner, "check", fake_check)
     sent = []
@@ -299,7 +299,7 @@ async def test_failed_run_keeps_check_output(schedule, monkeypatch):
     outs = iter(["письмо 1", "письмо 2", "", "", "письмо 3", "письмо 4", ""])
     errors = iter(["лимит", "лимит", "лимит", "", "лимит", ""])
 
-    async def fake_check(cmd, cwd):
+    async def fake_check(cmd, cwd, job=""):
         return 0, next(outs)
     monkeypatch.setattr(runner, "check", fake_check)
     sent = []

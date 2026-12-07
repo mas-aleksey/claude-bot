@@ -340,7 +340,7 @@ async def _fire(job: Job, project: str, launch) -> None:
     try:
         prompt = job.prompt
         if job.check:
-            rc, out = await runner.check(job.check, project)
+            rc, out = await runner.check(job.check, project, job=job.name)
             if rc:
                 raise RuntimeError(f"check, код {rc}: {out[-2000:]}")
             kept = json.loads(store.get(_held_key(job.name)) or "null") or {"text": "", "tries": 0}
