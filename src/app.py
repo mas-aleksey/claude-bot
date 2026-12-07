@@ -609,28 +609,29 @@ async def handle(msg: Message, prompt: str) -> None:
 async def notify(bot: Bot, name: str, text: str, project: str, sid: str | None) -> None:
     """Итог запуска по расписанию (`cron.NOTIFY`). С `TG_NOTIFY_CHAT` — в топик задачи в
     этой группе: топик привязан к её проекту и разговору, сообщение в нём продолжает его.
-    Без — в личку первому из `TG_ALLOWED_USER_ID`. Длинное обрезается: целиком оно в
-    панели по ссылке."""
-    parts = render.split(text, render.LIMIT - 500)
-    body = (f"📋 <b>{render.esc(name)}</b>\n{render.md(parts[0])}"
-            + ("\n…" if len(parts) > 1 else ""))
+    Без — в личку первому из `TG_ALLOWED_USER_ID`. Длинное — несколькими сообщениями:
+    итог задачи — это и есть её работа, например сводка."""
+    bodies = [render.md(p) for p in render.split(text, render.LIMIT - 500)]
+    bodies[0] = f"📋 <b>{render.esc(name)}</b>\n{bodies[0]}"
     if (url := os.environ.get("WEB_SELF", "").strip().rstrip("/")) and sid:
         query = urlencode({"project": project, "session": sid})
-        body += f'\n\n<a href="{html.escape(f"{url}/?{query}")}">разговор в панели</a>'
+        bodies[-1] += f'\n\n<a href="{html.escape(f"{url}/?{query}")}">разговор в панели</a>'
     group = os.environ.get("TG_NOTIFY_CHAT", "").strip()
     if not group:
-        if ALLOWED_IDS:
+        for body in bodies if ALLOWED_IDS else ():
             await _say(bot, ALLOWED_IDS[0], None, body)
         return
     thread = store.get(f"topic:{name}")
     try:
         if not thread:
             raise LookupError
-        await _say(bot, group, int(thread), body)
+        await _say(bot, group, int(thread), bodies[0])
     except (LookupError, TelegramBadRequest):
         # Топика ещё нет или его удалили в клиенте — заводим заново.
         thread = str((await bot.create_forum_topic(group, name)).message_thread_id)
         store.put(f"topic:{name}", thread)
+        await _say(bot, group, int(thread), bodies[0])
+    for body in bodies[1:]:
         await _say(bot, group, int(thread), body)
     store.put(f"{thread}:cwd", project)
     if sid:
