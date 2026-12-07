@@ -114,7 +114,8 @@ def box(cwd: str, mode: str, entry: str) -> tuple[list[str], str]:
     своего клиента, его даёт `task_env`. `.env` папки читает тоже клиент.
     """
     task = os.path.basename(cwd)
-    name = f"task-{task}-{time.time_ns() // 1_000_000}"
+    # Суффикс случайный: задачи одной папки по расписанию стартуют в одну миллисекунду.
+    name = f"task-{task}-{time.time_ns() // 1_000_000}-{os.urandom(2).hex()}"
     slug = sessions.slug(cwd)
     host = f"{TASKS_HOST_DIR}/{task}"
     # Точка монтирования `state/` внутри папки `:ro` создаётся заранее: в read-only её
